@@ -21,6 +21,21 @@ It walks every available Canal graph, tile circuit, core, and additional core.
 The exported fingerprint covers the structural `fabric` object; `meta` and
 `tech` are descriptive and do not affect it.
 
+## Generator variants
+
+The bridge follows the elaborated interconnect, not Garnet CLI intent. In the
+current Onyx generator, both sparse and `--dense-only` tile construction use a
+fixed four-column rotation of three `p` cores followed by one `m` core.
+Consequently, `--mem-ratio` does not change the live Onyx tile mix and must not
+be treated as an architecture variant. Amber's separate generator does use its
+memory-ratio parameter.
+
+Default sparse Onyx `p` cores are `CoreCombinerCore` instances whose native
+mode set includes `alu` alongside sparse modes. The bridge deliberately exports
+the native `alu` boundary as Lassen PE templates; it does not advertise the
+other sparse modes. Dense-only Onyx continues to export its native
+`OnyxDensePE` ALU boundary.
+
 The ready/valid graph's 17-bit native links represent a 16-bit schedulable
 payload. The bridge records both widths and exports payload width 16. The
 predicate graph remains width 1. Route instances cover core ports, switch-box
