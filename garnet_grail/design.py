@@ -15,6 +15,7 @@ from .semantics import (
     encode_controller,
     encode_pe,
     pe_component_spec,
+    pack_pe,
 )
 
 FABRIC_SCHEMA = "cgra-fabric/1"
@@ -432,9 +433,6 @@ class GarnetDesign:
             )
             predecessor_map[key] = tuple(predecessors)
             instance_id = self._node_key(node, native_width)
-            if instance_id in self._node_instance.values():
-                raise FabricError(f"non-unique live Canal node identity {instance_id}")
-            self._node_instance[key] = instance_id
             logical_width = self._logical_width(native_width)
             spec = self._route_spec(node, predecessors, logical_width)
             self._add_instance(
@@ -451,6 +449,7 @@ class GarnetDesign:
                 },
                 _RuntimeInstance(spec, "route", node.x, node.y),
             )
+            self._node_instance[key] = instance_id
             for index, source in enumerate(predecessors):
                 template_id = f"select_{index}"
                 self._route_choices[(instance_id, template_id)] = _RouteChoice(source, node)
@@ -780,27 +779,25 @@ class GarnetDesign:
         return active
 
     @staticmethod
-    def _merge_configs(configs):
-        values = {}
-        order = []
+    def _native_fragments(configs):
+        result = []
         for origin, entries in configs:
             if entries is None:
                 raise FabricError(f"native encoder {origin} returned no configuration")
             for entry in entries:
                 if not isinstance(entry, tuple) or len(entry) != 2:
-                    raise FabricError(f"native encoder {origin} returned malformed entry {entry!r}")
-                address, data = entry
-                if any(isinstance(value, bool) or not isinstance(value, int) for value in entry):
-                    raise FabricError(f"native encoder {origin} returned non-integer entry {entry!r}")
-                previous = values.get(address)
-                if previous is not None and previous != data:
                     raise FabricError(
-                        f"conflicting native configuration at 0x{address:x}: {previous} versus {data} ({origin})"
+                        f"native encoder {origin} returned malformed entry {entry!r}"
                     )
-                if previous is None:
-                    values[address] = data
-                    order.append(address)
-        return [(address, values[address]) for address in order]
+                if any(
+                    isinstance(value, bool) or not isinstance(value, int)
+                    for value in entry
+                ):
+                    raise FabricError(
+                        f"native encoder {origin} returned non-integer entry {entry!r}"
+                    )
+                result.append(entry)
+        return result
 
     def _configure_core(self, runtime, instruction, active_ports, node_name):
         active_key = f"{runtime.tag}{runtime.node_num}"
@@ -867,6 +864,7 @@ class GarnetDesign:
         )
         grouped = defaultdict(list)
         route_decisions = []
+        route_by_instance = {}
         io_decisions = []
         for decision in decisions:
             runtime = self._instances.get(decision.instance)
@@ -884,6 +882,11 @@ class GarnetDesign:
                     f"got {sorted(decision.binds)}"
                 )
             if runtime.kind == "route":
+                if decision.instance in route_by_instance:
+                    raise FabricError(
+                        f"static route {decision.instance} has multiple semantic selections"
+                    )
+                route_by_instance[decision.instance] = decision
                 route_decisions.append(decision)
             elif runtime.kind == "io":
                 io_decisions.append(decision)
@@ -970,6 +973,8 @@ class GarnetDesign:
             if runtime.kind == "pe":
                 operation = runtime.pe_encoders[decision.template]
                 instruction = encode_pe(operation, decision.binds)
+                if type(runtime.core).__name__ == "CoreCombinerCore":
+                    instruction = pack_pe(instruction)
             elif runtime.kind in ("memory", "pond"):
                 if runtime.kind == "memory":
                     exposes_valid = decision.template.endswith("_valid")
@@ -1022,7 +1027,7 @@ class GarnetDesign:
             )
             native_configs.append((instance_id, entries))
 
-        bitstream = self._merge_configs(native_configs)
+        bitstream = self._native_fragments(native_configs)
         if compress:
             try:
                 from cgra import compress_config_data

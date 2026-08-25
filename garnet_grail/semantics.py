@@ -180,6 +180,14 @@ def encode_pe(operation: PeOperation, binds: Mapping[str, int]):
         return helper(rb_mode=asm.Mode_t.CONST, rb_const=binds["value"])
     return helper()
 
+def pack_pe(instruction):
+    """Assemble one Lassen instruction for native cores that require packed bits."""
+    try:
+        from peak.assembler import Assembler
+    except ImportError as error:
+        raise FabricError("Peak native instruction assembler is unavailable") from error
+    return Assembler(type(instruction)).assemble(instruction)
+
 
 @dataclass(frozen=True)
 class ControllerContract:
@@ -388,20 +396,57 @@ def encode_controller(kind, binds, deployment, *, input_count, output_count):
         raise FabricError("controller port counts must be positive integers")
     allowed_deployment = {"init"}
     config = {}
+    selected_controllers = (
+        (("in2regfile", input_count, "input"), ("regfile2out", output_count, "output"))
+        if kind == "pond"
+        else (("in2agg", input_count, "input"), ("tb2out", output_count, "output"))
+    )
+    for prefix, selected_count, direction in selected_controllers:
+        for index in range(selected_count):
+            name = f"{prefix}_{index}_enable"
+            if name not in binds:
+                raise FabricError(
+                    f"{kind} selected {direction} port {index} has no controller"
+                )
+            if binds[name] != 1:
+                raise FabricError(
+                    f"{kind} selected {direction} port {index} requires "
+                    f"{prefix}_{index}_enable"
+                )
+            data_direction = "write" if direction == "input" else "read"
+            direction_enable = f"{prefix}_{index}_{data_direction}_enable"
+            if direction_enable not in binds or binds[direction_enable] != 1:
+                raise FabricError(
+                    f"{kind} selected {direction} port {index} requires "
+                    f"{direction_enable}"
+                )
+        for contract in contracts:
+            match = re.fullmatch(rf"{prefix}_([0-9]+)", contract.name)
+            if match is None:
+                continue
+            index = int(match.group(1))
+            enabled = binds[f"{contract.name}_enable"]
+            if enabled not in (0, 1):
+                raise FabricError(f"{contract.name}_enable must be 0 or 1")
+            if index < selected_count:
+                continue
+            if enabled:
+                raise FabricError(
+                    f"{kind} {contract.name} enables disconnected "
+                    f"{direction} port {index}"
+                )
+            for data_direction in ("write", "read", "mux_write"):
+                direction_enable = f"{contract.name}_{data_direction}_enable"
+                if direction_enable in binds and binds[direction_enable] != 0:
+                    raise FabricError(
+                        f"{kind} {contract.name} enables disconnected "
+                        f"{direction} port {index}"
+                    )
     for contract in contracts:
         prefix = contract.name
         enabled = binds[f"{prefix}_enable"]
         if enabled not in (0, 1):
             raise FabricError(f"{prefix}_enable must be 0 or 1")
-        match = re.search(r"_([0-9]+)$", prefix)
-        if kind == "pond" and enabled and match is not None:
-            index = int(match.group(1))
-            direction = "input" if prefix.startswith("in2regfile") else "output"
-            limit = input_count if direction == "input" else output_count
-            if index >= limit:
-                raise FabricError(
-                    f"{kind} {prefix} enables disconnected {direction} port {index}"
-                )
         if not enabled:
             continue
         dimensions = binds[f"{prefix}_dimensionality"]
@@ -409,7 +454,9 @@ def encode_controller(kind, binds, deployment, *, input_count, output_count):
             raise FabricError(
                 f"{prefix}_dimensionality must be in 1..{contract.max_dimensions}"
             )
-        extents = [binds[f"{prefix}_extent_{index}"] for index in range(dimensions)]
+        extents = [
+            binds[f"{prefix}_extent_{index}"] for index in range(dimensions)
+        ]
         if any(value < 1 for value in extents):
             raise FabricError(f"{prefix} enabled extents must be positive")
         entry = {

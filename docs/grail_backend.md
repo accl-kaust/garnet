@@ -63,8 +63,9 @@ fabric. Every decision must carry its stable source DFG `node`; no legacy
 node-less package is accepted. The bridge validates every instance, template,
 time, pin, and bind, then uses `Interconnect.get_node_bitstream_config`,
 `configure_placement`, `get_skip_addr`, and the normal Garnet bitstream writer.
-Conflicting writes to one configuration address are rejected; identical writes
-are deduplicated.
+Conflicting semantic claims are rejected before encoding. Native configuration
+fragments remain ordered for Garnet's compressor: ordinary same-address fields
+are OR-composed, while skip-compression SRAM writes may repeat.
 
 `deployment` is an explicit target-side dictionary keyed by the mandatory
 source DFG `decision.node` (or `mapping.io.node`), never by a physical fabric

@@ -4,7 +4,13 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from garnet_grail import FabricError, GarnetDesign, MappingPackage
+from garnet_grail import (
+    FabricError,
+    GarnetDesign,
+    MappingDecision,
+    MappingIO,
+    MappingPackage,
+)
 
 
 class SwitchBoxSide(Enum):
@@ -268,8 +274,10 @@ def _tile_network(core, width, *, registered=False, predicate=False, x=0, additi
     )
 
 
-def make_live_garnet(*, core_kind="pe", registered=True, with_pond=False):
-    core = FakeCore(
+def make_live_garnet(
+    *, core_kind="pe", registered=True, with_pond=False, core_type=FakeCore
+):
+    core = core_type(
         core_kind,
         inputs=(
             "PE_input_width_17_num_0", "PE_input_width_17_num_1", "PE_input_width_17_num_2",
@@ -490,6 +498,39 @@ def test_pe_active_ports_exclude_colocated_pond_ports(fake_lassen):
     assert all(name.startswith("PE_") for name in active)
 
 
+def test_core_combiner_receives_native_packed_pe_instruction(
+    fake_lassen, monkeypatch
+):
+    core_type = type("CoreCombinerCore", (FakeCore,), {})
+    garnet, interconnect, _, _ = make_live_garnet(
+        registered=False,
+        core_type=core_type,
+    )
+    monkeypatch.setattr(
+        "garnet_grail.design.pack_pe",
+        lambda instruction: ("packed", instruction),
+    )
+    design = GarnetDesign(garnet)
+    pe = find_instance(design.fabric_document(), "pe")
+
+    design.lower_mapping(
+        mapping_document(
+            design,
+            decisions=[
+                {
+                    "node": "pe-node",
+                    "instance": pe["id"],
+                    "template": "add",
+                    "time": 0,
+                }
+            ],
+        ),
+        compress=False,
+    )
+
+    assert interconnect.placement_calls[-1]["instruction"][0] == "packed"
+
+
 def test_predicate_route_resolves_the_native_one_bit_edge():
     garnet, interconnect, _, bit_nodes = make_live_garnet(registered=False)
     design = GarnetDesign(garnet)
@@ -674,6 +715,14 @@ def test_pond_rejects_controller_for_disconnected_physical_port():
     binds = zero_binds(template)
     binds.update(
         {
+            "in2regfile_0_enable": "1",
+            "in2regfile_0_dimensionality": "1",
+            "in2regfile_0_extent_0": "1",
+            "regfile2out_0_enable": "1",
+            "regfile2out_0_dimensionality": "1",
+            "regfile2out_0_extent_0": "1",
+            "in2regfile_0_write_enable": "1",
+            "regfile2out_0_read_enable": "1",
             "in2regfile_1_enable": "1",
             "in2regfile_1_dimensionality": "1",
             "in2regfile_1_extent_0": "1",
@@ -689,6 +738,64 @@ def test_pond_rejects_controller_for_disconnected_physical_port():
                         "node": "pond-node",
                         "instance": pond["id"],
                         "template": "configure_i1_o1",
+                        "time": 0,
+                        "binds": binds,
+                    }
+                ],
+            ),
+            compress=False,
+        )
+
+
+def test_selected_pond_ports_require_matching_controllers():
+    garnet, _, _, _ = make_live_garnet(with_pond=True)
+    design = GarnetDesign(garnet)
+    document = design.fabric_document()
+    pond = find_instance(document, "pond")
+    template = find_template(document, pond, "configure_i1_o1")
+
+    with pytest.raises(
+        FabricError,
+        match="selected input port 0 requires in2regfile_0_enable",
+    ):
+        design.lower_mapping(
+            mapping_document(
+                design,
+                decisions=[
+                    {
+                        "node": "pond-node",
+                        "instance": pond["id"],
+                        "template": template["id"],
+                        "time": 0,
+                        "binds": zero_binds(template),
+                    }
+                ],
+            ),
+            compress=False,
+        )
+    binds = zero_binds(template)
+    binds.update(
+        {
+            "in2regfile_0_enable": "1",
+            "in2regfile_0_dimensionality": "1",
+            "in2regfile_0_extent_0": "1",
+            "regfile2out_0_enable": "1",
+            "regfile2out_0_dimensionality": "1",
+            "regfile2out_0_extent_0": "1",
+        }
+    )
+    with pytest.raises(
+        FabricError,
+        match="selected input port 0 requires in2regfile_0_write_enable",
+    ):
+        design.lower_mapping(
+            mapping_document(
+                design,
+                decisions=[
+                    {
+                        "node": "pond-node",
+                        "instance": pond["id"],
+                        "template": template["id"],
                         "time": 0,
                         "binds": binds,
                     }
@@ -743,6 +850,31 @@ def test_memory_mapping_flattens_fixed_semantics_and_calls_native_lake_encoder()
     assert instruction["stencil_delay"] == 3
     assert interconnect.placement_calls[-1]["node_name"] == "memory-node"
     assert instruction["config"]["stencil_valid"]["extent"] == [900, 100]
+    disconnected = dict(binds)
+    disconnected.update(
+        {
+            "in2agg_1_enable": "1",
+            "in2agg_1_dimensionality": "1",
+            "in2agg_1_extent_0": "1",
+        }
+    )
+    with pytest.raises(FabricError, match="disconnected input port 1"):
+        design.lower_mapping(
+            mapping_document(
+                design,
+                decisions=[
+                    {
+                        "node": "memory-node",
+                        "instance": memory["id"],
+                        "template": "configure_i1_o1_valid",
+                        "time": 0,
+                        "binds": disconnected,
+                    }
+                ],
+            ),
+            deployment=deployment,
+            compress=False,
+        )
 
 
 def test_mapping_reader_rejects_malformed_package_and_fingerprint():
@@ -768,28 +900,130 @@ def test_mapping_reader_rejects_malformed_package_and_fingerprint():
     with pytest.raises(FabricError, match="decimal string"):
         MappingPackage.from_dict(bad_bind)
 
+    with pytest.raises(FabricError, match="node must be a nonempty string"):
+        MappingDecision("", "instance", "template", 0)
+    with pytest.raises(FabricError, match="binds.value must be an integer"):
+        MappingDecision("node", "instance", "template", 0, {"value": True})
+    with pytest.raises(FabricError, match="time must be an integer"):
+        MappingDecision("node", "instance", "template", -1)
+    with pytest.raises(FabricError, match="direction must be input or output"):
+        MappingIO("node", "instance", 0, "sideways")
+
+    decision = MappingDecision("node", "instance", "template", 0, {"value": 7})
+    io = MappingIO("source", "endpoint", 0, "input")
+    with pytest.raises(FabricError, match="provenance.generator"):
+        MappingPackage(
+            design.fingerprint,
+            1,
+            1,
+            (decision,),
+            (io,),
+            {"generator": "other", "dfg": "graph"},
+        )
+    with pytest.raises(FabricError, match="duplicate committed decision"):
+        MappingPackage(
+            design.fingerprint,
+            1,
+            1,
+            (decision, decision),
+            (),
+            {"generator": "Grail.emit_mapping/1", "dfg": "graph"},
+        )
+
     with pytest.raises(FabricError, match="does not match"):
         design.lower_mapping(mapping_document(design, fabric="sha256:" + "0" * 64), compress=False)
 
 
-def test_conflicting_native_configuration_writes_fail_explicitly():
-    garnet, interconnect, wide_nodes, _ = make_live_garnet(registered=True)
+def test_native_configuration_fragments_or_and_preloads_retain_order(fake_lassen):
+    garnet, interconnect, _, _ = make_live_garnet(registered=False)
     design = GarnetDesign(garnet)
-    configurable = []
-    for destination in wide_nodes:
+    document = design.fabric_document()
+    pe = find_instance(document, "pe")
+    interconnect.placement_results[(0, 0, "p")] = [
+        (0xCAFE, 0x01),
+        (0xCAFE, 0x04),
+        (0xDEAD, 11),
+        (0xDEAD, 22),
+    ]
+
+    native = design.lower_mapping(
+        mapping_document(
+            design,
+            decisions=[
+                {
+                    "node": "pe-node",
+                    "instance": pe["id"],
+                    "template": "add",
+                    "time": 0,
+                }
+            ],
+        ),
+        compress=True,
+    )
+
+    assert native.bitstream == (
+        (0xCAFE, 0x05),
+        (0xDEAD, 11),
+        (0xDEAD, 22),
+    )
+
+
+def test_native_fragments_from_distinct_claims_or_at_shared_address():
+    garnet, interconnect, wide_nodes, bit_nodes = make_live_garnet(registered=True)
+    design = GarnetDesign(garnet)
+    configurable = {}
+    for destination in wide_nodes + bit_nodes:
         for source in destination.get_conn_in():
             if len(destination.get_conn_in()) > 1:
-                configurable.append((source, destination, *design.fabric_ids_for_edge(source, destination)))
-    first, second = configurable[:2]
+                item = (
+                    source,
+                    destination,
+                    *design.fabric_ids_for_edge(source, destination),
+                )
+                configurable.setdefault(item[2], item)
+    first, second = tuple(configurable.values())[:2]
     interconnect.route_configs[(first[0], first[1])] = [(0xCAFE, 1)]
     interconnect.route_configs[(second[0], second[1])] = [(0xCAFE, 2)]
 
-    package = mapping_document(
-        design,
-        decisions=[
-            {"instance": first[2], "template": first[3], "time": 0},
-            {"instance": second[2], "template": second[3], "time": 0},
-        ],
+    native = design.lower_mapping(
+        mapping_document(
+            design,
+            decisions=[
+                {"instance": first[2], "template": first[3], "time": 0},
+                {"instance": second[2], "template": second[3], "time": 0},
+            ],
+        ),
+        compress=True,
     )
-    with pytest.raises(FabricError, match="conflicting native configuration"):
-        design.lower_mapping(package, compress=False)
+
+    assert native.bitstream == ((0xCAFE, 3),)
+
+
+def test_static_route_rejects_multiple_semantic_selections():
+    garnet, _, wide_nodes, _ = make_live_garnet(registered=True)
+    design = GarnetDesign(garnet)
+    destination = next(
+        node for node in wide_nodes
+        if len(node.get_conn_in()) > 1
+    )
+    selections = [
+        design.fabric_ids_for_edge(source, destination)
+        for source in destination.get_conn_in()
+    ]
+
+    with pytest.raises(FabricError, match="multiple semantic selections"):
+        design.lower_mapping(
+            mapping_document(
+                design,
+                decisions=[
+                    {
+                        "node": f"route-{index}",
+                        "instance": instance,
+                        "template": template,
+                        "time": 0,
+                    }
+                    for index, (instance, template) in enumerate(selections)
+                ],
+            ),
+            compress=False,
+        )
