@@ -374,6 +374,49 @@ def test_live_graph_emits_complete_conformant_fabric_with_distinct_bit_and_data_
     assert GarnetDesign(garnet).fingerprint == design.fingerprint
 
 
+def test_live_control_ports_are_excluded_from_schedulable_fabric():
+    garnet, _, _, _ = make_live_garnet()
+    tile = garnet.interconnect.get_graph(1)[(0, 0)]
+    flush = PortNode("flush", 0, 0, 1)
+    tile.ports["flush"] = flush
+    tile.inputs = tuple(tile.inputs) + ("flush",)
+
+    document = GarnetDesign(garnet).fabric_document()
+
+    assert all("flush" not in instance["id"] for instance in document["instances"])
+    assert all(
+        "flush" not in pin
+        for net in document["nets"]
+        for pin in net["pins"]
+    )
+
+
+def test_legacy_pond_with_null_mode_list_uses_native_pond_contract():
+    pond_type = type(
+        "PondCore",
+        (FakeCore,),
+        {
+            "get_modes_supported": lambda self: None,
+            "get_port_remap": lambda self: {
+                "data_in_pond_0": "PondTop_input_width_17_num_0",
+                "data_out_pond_0": "PondTop_output_width_17_num_0",
+            },
+        },
+    )
+    garnet, _, _, _ = make_live_garnet()
+    garnet.interconnect.tile_circuits[(0, 0)].additional_cores = [
+        pond_type(
+            "pond",
+            ("PondTop_input_width_17_num_0",),
+            ("PondTop_output_width_17_num_0",),
+        )
+    ]
+
+    document = GarnetDesign(garnet).fabric_document()
+
+    assert find_instance(document, "pond")
+
+
 def test_pe_mapping_uses_lassen_instruction_and_native_placement_encoder(fake_lassen):
     garnet, interconnect, _, _ = make_live_garnet(registered=False)
     design = GarnetDesign(garnet)

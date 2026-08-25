@@ -93,6 +93,18 @@ class GarnetDesign:
         return 16 if native_width == 17 else native_width
 
     @staticmethod
+    def _schedulable_port(name):
+        return str(name).lower() not in {
+            "clk",
+            "clk_en",
+            "config",
+            "config_en",
+            "flush",
+            "reset",
+            "stall",
+        }
+
+    @staticmethod
     def _slug(value):
         result = re.sub(r"[^A-Za-z0-9_]+", "_", str(value)).strip("_").lower()
         return result or "unnamed"
@@ -210,7 +222,8 @@ class GarnetDesign:
     @classmethod
     def _core_modes(cls, core, kind):
         get_modes = getattr(core, "get_modes_supported", None)
-        modes = tuple(str(mode) for mode in get_modes()) if callable(get_modes) else ()
+        raw_modes = get_modes() if callable(get_modes) else ()
+        modes = tuple(str(mode) for mode in raw_modes) if raw_modes else ()
         if modes:
             return modes
         # The legacy PondCore predates Lake's get_modes_supported API. Its live
@@ -304,7 +317,11 @@ class GarnetDesign:
                     continue
                 tile = graph[coord]
                 discovered = []
-                discovered.extend(getattr(tile, "ports", {}).values())
+                discovered.extend(
+                    node
+                    for name, node in getattr(tile, "ports", {}).items()
+                    if self._schedulable_port(name)
+                )
                 switchbox = getattr(tile, "switchbox", None)
                 if switchbox is not None:
                     get_sbs = getattr(switchbox, "get_all_sbs", None)
@@ -455,6 +472,7 @@ class GarnetDesign:
         for (x, y), tile in sorted(self.interconnect.tile_circuits.items()):
             for index, core in enumerate(self._core_list(tile)):
                 kind = self._core_kind(core)
+                native_ports = self._native_core_ports(core)
                 record = {
                     "x": x,
                     "y": y,
@@ -462,12 +480,12 @@ class GarnetDesign:
                     "core": core,
                     "kind": kind,
                     "tags": self._tags(core),
+                    "ports": native_ports,
                 }
                 self._core_records.append(record)
                 core_by_coord[(x, y)].append(record)
                 if kind == "io":
                     continue
-                native_ports = self._native_core_ports(core)
                 native_to_resource = self._resource_names(native_ports)
                 pin_widths = {
                     native_to_resource[name]: width
@@ -550,7 +568,6 @@ class GarnetDesign:
                 )
                 record["instance"] = instance_id
                 record["runtime"] = runtime
-                record["ports"] = native_ports
 
         # Join native core ports to graph PortNodes. IO cores become directional
         # endpoint instances rather than exposing controller/transport state.
@@ -567,7 +584,7 @@ class GarnetDesign:
                 continue
             matches = []
             for record in core_by_coord[(node.x, node.y)]:
-                ports = self._native_core_ports(record["core"])
+                ports = record["ports"]
                 expected = "output" if is_output else "input"
                 if node.name in ports and ports[node.name][0] == expected:
                     matches.append(record)
