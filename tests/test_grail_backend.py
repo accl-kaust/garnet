@@ -1,5 +1,8 @@
+import os
+import subprocess
 import sys
 from enum import Enum
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -245,6 +248,12 @@ class FakeGarnet:
         self.height = 1
         self.ready_valid = True
         self.io_sides = ["North"]
+        self.pond_fix_calls = []
+        self.pond_fix_result = []
+
+    def fix_pond_flush_bug(self, placement, routing):
+        self.pond_fix_calls.append((placement, routing))
+        return list(self.pond_fix_result)
 
 
 def _tile_network(core, width, *, registered=False, predicate=False, x=0, additional=()):
@@ -354,6 +363,147 @@ def fake_lassen(monkeypatch):
     monkeypatch.setitem(sys.modules, "lassen", lassen)
     monkeypatch.setitem(sys.modules, "lassen.asm", asm)
     return asm
+
+
+def test_soc_rtl_defaults_to_onyx_when_which_soc_is_unset(tmp_path):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    git = fake_bin / "git"
+    git.write_text(
+        "#!/bin/sh\n"
+        "[ \"$1\" = clone ] && /usr/bin/mkdir -p \"$3\"\n",
+        encoding="utf-8",
+    )
+    git.chmod(0o755)
+    for command in ("make", "cp", "mv"):
+        stub = fake_bin / command
+        stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        stub.chmod(0o755)
+    environment = dict(os.environ)
+    environment.pop("WHICH_SOC", None)
+    environment["PATH"] = f"{fake_bin}:/usr/bin:/bin"
+    script = (
+        Path(__file__).parents[1]
+        / "mflowgen"
+        / "common"
+        / "soc-rtl-v2"
+        / "run.sh"
+    )
+
+    result = subprocess.run(
+        ["bash", str(script)],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "unbound variable" not in result.stderr
+
+
+def test_stencil_valid_only_memory_emits_zero_data_controller_template():
+    core_type = type(
+        "StencilValidOnlyCore",
+        (FakeCore,),
+        {
+            "get_modes_supported": lambda self: ["stencil_valid"],
+            "get_port_remap": lambda self: {
+                "STENCIL_VALID": {
+                    "stencil_valid": "PE_output_width_1_num_0",
+                }
+            },
+        },
+    )
+    core = core_type("memory", (), ("PE_output_width_1_num_0",))
+    valid = PortNode("PE_output_width_1_num_0", 0, 0, 1)
+    tile = FakeGraphTile(
+        0,
+        0,
+        core,
+        [valid],
+        inputs=(),
+        outputs=(valid.name,),
+    )
+    interconnect = FakeInterconnect(
+        {1: FakeGraph(1, [tile])},
+        {(0, 0): FakeTileCircuit(core)},
+    )
+    design = GarnetDesign(FakeGarnet(interconnect))
+    document = design.fabric_document()
+    memory = find_instance(document, "memory")
+    template = find_template(document, memory, "configure_i0_o0_valid")
+    binds = zero_binds(template)
+    binds.update(
+        {
+            "stencil_valid_enable": "1",
+            "stencil_valid_dimensionality": "1",
+            "stencil_valid_extent_0": "1",
+            "stencil_valid_cycle_stride_0": "1",
+        }
+    )
+
+    design.lower_mapping(
+        mapping_document(
+            design,
+            decisions=[
+                {
+                    "node": "valid-node",
+                    "instance": memory["id"],
+                    "template": template["id"],
+                    "time": 0,
+                    "binds": binds,
+                }
+            ],
+        ),
+        compress=False,
+    )
+
+    assert template["ins"] == []
+    assert len(template["outs"]) == 1
+    instruction = interconnect.placement_calls[-1]["instruction"]
+    assert set(instruction["config"]) == {"stencil_valid"}
+
+
+
+def test_standard_memory_exposes_pointwise_valid_only_execution():
+    garnet, interconnect, _, _ = make_live_garnet(
+        core_kind="memory",
+        registered=False,
+    )
+    design = GarnetDesign(garnet)
+    document = design.fabric_document()
+    memory = find_instance(document, "memory")
+    template = find_template(document, memory, "configure_i0_o0_valid")
+    binds = zero_binds(template)
+    binds.update(
+        {
+            "stencil_valid_enable": "1",
+            "stencil_valid_dimensionality": "1",
+            "stencil_valid_extent_0": "1",
+            "stencil_valid_cycle_stride_0": "1",
+        }
+    )
+
+    design.lower_mapping(
+        mapping_document(
+            design,
+            decisions=[
+                {
+                    "node": "pointwise-valid",
+                    "instance": memory["id"],
+                    "template": template["id"],
+                    "time": 0,
+                    "binds": binds,
+                }
+            ],
+        ),
+        compress=False,
+    )
+
+    instruction = interconnect.placement_calls[-1]["instruction"]
+    assert set(instruction["config"]) == {"stencil_valid"}
 
 
 def test_live_graph_emits_complete_conformant_fabric_with_distinct_bit_and_data_networks():
@@ -601,11 +751,19 @@ def test_io_mapping_uses_directional_endpoint_and_native_io_configuration():
 
 
 def test_pond_mapping_flattens_fixed_semantics_and_gets_addresses_only_from_deployment():
-    garnet, interconnect, _, _ = make_live_garnet(with_pond=True)
+    garnet, interconnect, _, bit_nodes = make_live_garnet(with_pond=True)
     design = GarnetDesign(garnet)
     document = design.fabric_document()
     pond = find_instance(document, "pond")
     template = find_template(document, pond, "configure_i1_o1")
+    destination = next(
+        node for node in bit_nodes if len(node.get_conn_in()) > 1
+    )
+    source = destination.get_conn_in()[0]
+    route_instance, route_template = design.fabric_ids_for_edge(
+        source, destination
+    )
+    garnet.pond_fix_result = [(0xF00D, 0x10)]
     assert {"stencil_delay", "in2regfile_0_dimensionality", "in2regfile_0_extent_0", "regfile2out_0_cycle_start"} <= bind_names(template)
     assert template["ins"] and template["outs"]
     assert all(bind["source"] == "node_parameter" and bind["parameter"] == bind["name"] for bind in template["binds"])
@@ -627,7 +785,13 @@ def test_pond_mapping_flattens_fixed_semantics_and_gets_addresses_only_from_depl
                 "template": "configure_i1_o1",
                 "time": 0,
                 "binds": binds,
-            }
+            },
+            {
+                "node": "route-node",
+                "instance": route_instance,
+                "template": route_template,
+                "time": 0,
+            },
         ],
     )
     physical_deployment = {
@@ -649,7 +813,7 @@ def test_pond_mapping_flattens_fixed_semantics_and_gets_addresses_only_from_depl
         }
     }
 
-    design.lower_mapping(package, deployment=deployment, compress=False)
+    native = design.lower_mapping(package, deployment=deployment, compress=False)
 
     call = next(
         call for call in interconnect.placement_calls
@@ -659,6 +823,14 @@ def test_pond_mapping_flattens_fixed_semantics_and_gets_addresses_only_from_depl
     assert instruction["mode"] == "pond"
     assert instruction["config"]["regfile2out_0"]["read_data_starting_addr"] == [0]
     assert call["node_name"] == "pond-node"
+    assert native.bitstream == (
+        (0x1001, 1),
+        (0xF00D, 0x10),
+        (0x2001, 2),
+    )
+    placement, routing = garnet.pond_fix_calls[-1]
+    assert placement == {"M0": (0, 0)}
+    assert list(routing.values()) == [[[source, destination]]]
 
 
 def test_pond_rejects_preload_combined_with_controller_configuration():

@@ -74,6 +74,8 @@ class GarnetDesign:
         ):
             if not callable(getattr(interconnect, method, None)):
                 raise FabricError(f"live Garnet interconnect lacks {method}")
+        if not callable(getattr(garnet, "fix_pond_flush_bug", None)):
+            raise FabricError("live Garnet object lacks fix_pond_flush_bug")
         self.garnet = garnet
         self.interconnect = interconnect
         self._instances = {}
@@ -511,6 +513,8 @@ class GarnetDesign:
                             selected = tuple(
                                 mode for mode in live_modes if mode.lower() == "lake"
                             )
+                        if not selected and live_modes == ("stencil_valid",):
+                            selected = live_modes
                     else:
                         selected = tuple(
                             mode for mode in live_modes
@@ -960,6 +964,30 @@ class GarnetDesign:
                 (f"{decision.instance}.{decision.template}", entries)
             )
 
+        pond_placement = {
+            f"M{self._instances[instance_id].node_num}": (
+                self._instances[instance_id].x,
+                self._instances[instance_id].y,
+            )
+            for instance_id in grouped
+            if self._instances[instance_id].kind == "pond"
+        }
+        native_routing = {}
+        for index, decision in enumerate(route_decisions):
+            choice = self._route_choices[(decision.instance, decision.template)]
+            if choice.source is not None:
+                native_routing[f"route{index}"] = [
+                    [choice.source, choice.destination]
+                ]
+        native_configs.append(
+            (
+                "fix_pond_flush_bug",
+                self.garnet.fix_pond_flush_bug(
+                    pond_placement,
+                    native_routing,
+                ),
+            )
+        )
         for instance_id, committed in sorted(grouped.items()):
             runtime = self._instances[instance_id]
             signatures = {
@@ -985,7 +1013,7 @@ class GarnetDesign:
                             "output disagrees with stencil_valid_enable"
                         )
                 match = re.fullmatch(
-                    r"configure_i([1-9][0-9]*)_o([1-9][0-9]*)(?:_valid)?",
+                    r"configure_i([0-9]+)_o([0-9]+)(?:_valid)?",
                     decision.template,
                 )
                 if match is None:

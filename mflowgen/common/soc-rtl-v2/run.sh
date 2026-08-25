@@ -7,7 +7,7 @@ CUR_DIR=$(pwd)
 # Clone the SoC Repo
 git clone https://github.com/StanfordAHA/AhaM3SoC.git aham3soc
 
-if [ "$WHICH_SOC" == "amber" ]; then
+if [ "${WHICH_SOC:-onyx}" == "amber" ]; then
     # NOW: to make this branch (master-tsmc) work, must use amber soc
     # FIXME/TODO: should be part of top-level parms
     # FIXME/TODO: whrere are top-level parms???

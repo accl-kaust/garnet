@@ -46,7 +46,9 @@ controllers, directions, and dimensions are disabled with `*_enable`,
 `*_write_enable`/`*_read_enable`/`*_mux_write_enable`, and
 `*_dimensionality` binds. Memory and pond templates match live data-port
 arities. Memory templates ending in `_valid` expose `stencil_valid` after all
-data outputs; `stencil_delay` is forwarded as a nonnegative native parameter.
+data outputs; `configure_i0_o0_valid` represents valid-only pointwise
+execution without allocating data controllers. `stencil_delay` is forwarded
+as a nonnegative native parameter.
 Unsupported operations and unknown, missing, or extra binds fail before native
 configuration is generated.
 

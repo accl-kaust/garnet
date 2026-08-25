@@ -309,10 +309,14 @@ def controller_component_spec(kind, native_ports, native_to_resource, modes, por
             raise FabricError(f"Lake semantic data port {semantic} is ambiguous")
         data_ports[direction][index] = resource
     stencil_resource = None
-    if kind == "memory" and isinstance(port_remap, Mapping):
-        mappings = [
-            value for value in port_remap.values() if isinstance(value, Mapping)
-        ]
+    if kind == "memory":
+        mappings = [remap]
+        if isinstance(port_remap, Mapping):
+            mappings.extend(
+                value
+                for value in port_remap.values()
+                if isinstance(value, Mapping)
+            )
         for mapping in mappings:
             for semantic, candidate in mapping.items():
                 if str(semantic).lower() != "stencil_valid":
@@ -327,22 +331,46 @@ def controller_component_spec(kind, native_ports, native_to_resource, modes, por
     for direction, indexed in data_ports.items():
         if sorted(indexed) != list(range(len(indexed))):
             raise FabricError(f"Lake {direction} data port indices must be contiguous from zero")
-    if not data_ports["input"] or not data_ports["output"]:
+    has_inputs = bool(data_ports["input"])
+    has_outputs = bool(data_ports["output"])
+    if has_inputs != has_outputs:
+        raise FabricError(f"live {kind} mode has an incomplete schedulable data plane")
+    if not has_inputs and (kind != "memory" or stencil_resource is None):
         raise FabricError(f"live {kind} mode has no schedulable data input/output ports")
     bind_contract = tuple(
         Bind(name, "node_parameter", parameter=name)
         for name in controller_binds(kind)
     )
     templates = []
-    for input_count in range(1, len(data_ports["input"]) + 1):
+    if stencil_resource is not None:
+        templates.append(
+            Template(
+                "configure_i0_o0_valid",
+                "exec",
+                "MEMORY",
+                (),
+                ((stencil_resource, 0),),
+                (
+                    Allocation("issue", at=0),
+                    Allocation(stencil_resource, at=0),
+                ),
+                binds=bind_contract,
+                attrs={"modes": ",".join(modes)},
+            )
+        )
+    input_counts = range(1, len(data_ports["input"]) + 1) if has_inputs else ()
+    output_counts = range(1, len(data_ports["output"]) + 1) if has_outputs else ()
+    for input_count in input_counts:
         inputs = tuple(
             (data_ports["input"][index], 0) for index in range(input_count)
         )
-        for output_count in range(1, len(data_ports["output"]) + 1):
+        for output_count in output_counts:
             data_outputs = tuple(
                 (data_ports["output"][index], 0) for index in range(output_count)
             )
-            valid_options = (False, True) if stencil_resource is not None else (False,)
+            valid_options = (
+                (False, True) if stencil_resource is not None else (False,)
+            )
             for with_valid in valid_options:
                 outputs = data_outputs + (
                     ((stencil_resource, 0),) if with_valid else ()
@@ -388,12 +416,12 @@ def encode_controller(kind, binds, deployment, *, input_count, output_count):
     if (
         isinstance(input_count, bool)
         or not isinstance(input_count, int)
-        or input_count < 1
+        or input_count < 0
         or isinstance(output_count, bool)
         or not isinstance(output_count, int)
-        or output_count < 1
+        or output_count < 0
     ):
-        raise FabricError("controller port counts must be positive integers")
+        raise FabricError("controller port counts must be nonnegative integers")
     allowed_deployment = {"init"}
     config = {}
     selected_controllers = (
