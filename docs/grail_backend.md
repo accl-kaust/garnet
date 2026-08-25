@@ -42,9 +42,13 @@ name. PE `CONST` and `LUT` use `node_literal`. Lake memory and pond controller
 parameters use `node_parameter`; there is no literal fallback.
 
 Fixed controller vectors are flattened to stable scalar names. Unused
-controllers and dimensions are disabled with their `*_enable` and
-`*_dimensionality` binds. Unsupported operations and unknown, missing, or
-extra binds fail before native configuration is generated.
+controllers, directions, and dimensions are disabled with `*_enable`,
+`*_write_enable`/`*_read_enable`/`*_mux_write_enable`, and
+`*_dimensionality` binds. Memory and pond templates match live data-port
+arities. Memory templates ending in `_valid` expose `stencil_valid` after all
+data outputs; `stencil_delay` is forwarded as a nonnegative native parameter.
+Unsupported operations and unknown, missing, or extra binds fail before native
+configuration is generated.
 
 ## Lowering
 
@@ -55,14 +59,20 @@ design.write_bitstream("out.bs", native, glb_tile_mem_size=256 * 1024)
 ```
 
 Lowering requires the mapping fingerprint and context count to match the live
-fabric. It validates every instance, template, time, pin, and bind, then uses
-`Interconnect.get_node_bitstream_config`, `configure_placement`,
-`get_skip_addr`, and the normal Garnet bitstream writer. Conflicting writes to
-one configuration address are rejected; identical writes are deduplicated.
+fabric. Every decision must carry its stable source DFG `node`; no legacy
+node-less package is accepted. The bridge validates every instance, template,
+time, pin, and bind, then uses `Interconnect.get_node_bitstream_config`,
+`configure_placement`, `get_skip_addr`, and the normal Garnet bitstream writer.
+Conflicting writes to one configuration address are rejected; identical writes
+are deduplicated.
 
-`deployment` is an explicit target-side dictionary keyed by mapped instance
-ID. It carries physical facts which are deliberately outside mapping binds:
-Lake local-buffer `*_write_start`, `*_read_start`, and `*_mux_write_start`
-addresses, plus optional variable-length SRAM `init` content. Controllers,
-configuration addresses, packed words, bitstream compression, and launch
-policy never enter `cgra-fabric/1` or `cgra-mapping/1`.
+`deployment` is an explicit target-side dictionary keyed by mapped fabric
+instance ID. The mandatory decision `node` lets the integration associate
+source metadata with that physical instance directly; signature matching and
+sidecar inference are prohibited. Deployment carries physical facts
+deliberately outside mapping binds: Lake local-buffer `*_write_start`,
+`*_read_start`, and `*_mux_write_start` addresses, plus optional
+variable-length SRAM `init` content.
+Controller and buffer names, configuration addresses, packed words, bitstream
+compression, and launch policy never enter `cgra-fabric/1` or
+`cgra-mapping/1`.

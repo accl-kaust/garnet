@@ -104,7 +104,13 @@ class GarnetDesign:
     @classmethod
     def _node_key(cls, node, native_width):
         kind = type(node).__name__
-        prefix = f"w{cls._logical_width(native_width)}.x{node.x}.y{node.y}"
+        logical_width = cls._logical_width(native_width)
+        network = (
+            f"w{logical_width}"
+            if logical_width == native_width
+            else f"w{logical_width}n{native_width}"
+        )
+        prefix = f"{network}.x{node.x}.y{node.y}"
         if kind == "PortNode":
             detail = "port." + cls._slug(node.name)
         elif kind == "SwitchBoxNode":
@@ -150,13 +156,19 @@ class GarnetDesign:
         return str(value)
 
     @classmethod
-    def _port_width(cls, name):
+    def _port_width(cls, port, name):
         match = re.search(r"width_([0-9]+)", name)
         if match is None:
             match = re.search(r"(?:^|_)(1|16|17)(?:_|$)", name)
-        if match is None:
-            return None
-        return cls._logical_width(int(match.group(1)))
+        if match is not None:
+            return cls._logical_width(int(match.group(1)))
+        try:
+            width = len(port)
+        except TypeError:
+            width = getattr(port, "N", None)
+        if isinstance(width, int) and not isinstance(width, bool) and width > 0:
+            return cls._logical_width(width)
+        return None
 
     @staticmethod
     def _core_list(tile):
@@ -216,7 +228,7 @@ class GarnetDesign:
                 continue
             for port in method():
                 name = cls._port_name(port)
-                width = cls._port_width(name)
+                width = cls._port_width(port, name)
                 if width is None:
                     continue
                 previous = result.get(name)
@@ -471,8 +483,40 @@ class GarnetDesign:
                     tag = "p"
                     modes = ()
                 else:
-                    modes = self._core_modes(core, kind)
-                    spec = controller_component_spec(kind, pin_widths, modes)
+                    live_modes = self._core_modes(core, kind)
+                    if kind == "memory":
+                        selected = tuple(
+                            mode for mode in live_modes if mode.lower() == "ub"
+                        )
+                        if not selected:
+                            selected = tuple(
+                                mode for mode in live_modes if mode.lower() == "lake"
+                            )
+                    else:
+                        selected = tuple(
+                            mode for mode in live_modes
+                            if mode.lower() in ("pond", "ub")
+                        )
+                        if not selected and len(live_modes) == 1:
+                            selected = live_modes
+                    if len(selected) != 1:
+                        raise FabricError(
+                            f"live {kind} at ({x}, {y}) has no unique supported "
+                            f"controller mode in {live_modes}"
+                        )
+                    modes = selected
+                    get_remap = getattr(core, "get_port_remap", None)
+                    if not callable(get_remap):
+                        raise FabricError(
+                            f"live {kind} core at ({x}, {y}) has no semantic port remap"
+                        )
+                    spec = controller_component_spec(
+                        kind,
+                        native_ports,
+                        native_to_resource,
+                        modes,
+                        get_remap(),
+                    )
                     pe_encoders = None
                     tag = "M" if kind == "pond" else "m"
                 node_num = tag_counts[tag]
@@ -676,8 +720,8 @@ class GarnetDesign:
             raise TypeError("deployment must be a mapping keyed by fabric instance ID")
         result = {}
         for instance, values in deployment.items():
-            if not isinstance(instance, str) or not isinstance(values, Mapping):
-                raise FabricError("deployment entries must map instance strings to objects")
+            if not isinstance(instance, str) or not instance or not isinstance(values, Mapping):
+                raise FabricError("deployment entries must map nonempty instance IDs to objects")
             result[instance] = dict(values)
         return result
 
@@ -791,6 +835,7 @@ class GarnetDesign:
         decisions = sorted(
             package.decisions,
             key=lambda item: (
+                item.node,
                 item.instance,
                 item.template,
                 item.time,
@@ -821,6 +866,53 @@ class GarnetDesign:
                 io_decisions.append(decision)
             else:
                 grouped[decision.instance].append(decision)
+
+        io_by_instance = {}
+        seen_io_nodes = set()
+        for io in package.io:
+            runtime = self._instances.get(io.instance)
+            if runtime is None or runtime.kind != "io" or runtime.io_direction != io.direction:
+                raise FabricError(
+                    f"I/O node {io.node} targets non-{io.direction} endpoint {io.instance}"
+                )
+            if io.instance in io_by_instance or io.node in seen_io_nodes:
+                raise FabricError("each mapping.io node and endpoint must be unique")
+            io_by_instance[io.instance] = io
+            seen_io_nodes.add(io.node)
+        io_decision_by_instance = {}
+        for decision in io_decisions:
+            if decision.instance in io_decision_by_instance:
+                raise FabricError(
+                    f"static I/O endpoint {decision.instance} has multiple executions"
+                )
+            io_decision_by_instance[decision.instance] = decision
+        if set(io_by_instance) != set(io_decision_by_instance):
+            raise FabricError("mapping.io and I/O execution decisions must match exactly")
+        for instance_id, io in io_by_instance.items():
+            decision = io_decision_by_instance[instance_id]
+            if decision.node != io.node or decision.time != io.time:
+                raise FabricError(
+                    f"I/O decision {instance_id} disagrees with mapping.io node/time"
+                )
+
+        execution_nodes = {}
+        for instance_id, committed in grouped.items():
+            nodes = {decision.node for decision in committed}
+            if len(nodes) != 1:
+                raise FabricError(
+                    f"static core {instance_id} is assigned multiple DFG nodes"
+                )
+            execution_nodes[instance_id] = next(iter(nodes))
+        allowed_deployment_instances = {
+            instance_id
+            for instance_id in execution_nodes
+            if self._instances[instance_id].kind in ("memory", "pond")
+        } | set(io_by_instance)
+        unknown_deployment = sorted(set(deployment) - allowed_deployment_instances)
+        if unknown_deployment:
+            raise FabricError(
+                f"deployment names unmapped or non-deployable fabric instances {unknown_deployment}"
+            )
 
         active_ports = self._active_ports(decisions)
         native_configs = []
@@ -856,9 +948,16 @@ class GarnetDesign:
                 operation = runtime.pe_encoders[decision.template]
                 instruction = encode_pe(operation, decision.binds)
             elif runtime.kind in ("memory", "pond"):
+                if runtime.kind == "memory":
+                    exposes_valid = decision.template.endswith("_valid")
+                    enables_valid = decision.binds["stencil_valid_enable"]
+                    if enables_valid not in (0, 1) or bool(enables_valid) != exposes_valid:
+                        raise FabricError(
+                            f"{decision.instance}.{decision.template} stencil_valid "
+                            "output disagrees with stencil_valid_enable"
+                        )
                 instruction = encode_controller(
                     runtime.kind,
-                    runtime.modes,
                     decision.binds,
                     deployment.get(instance_id, {}),
                 )
@@ -867,20 +966,7 @@ class GarnetDesign:
             entries = self._configure_core(runtime, instruction, active_ports)
             native_configs.append((instance_id, entries))
 
-        mapped_io = set()
-        for io in package.io:
-            runtime = self._instances.get(io.instance)
-            if runtime is None or runtime.kind != "io" or runtime.io_direction != io.direction:
-                raise FabricError(
-                    f"I/O node {io.node} targets non-{io.direction} endpoint {io.instance}"
-                )
-            mapped_io.add(io.instance)
-        for decision in io_decisions:
-            if decision.instance not in mapped_io:
-                raise FabricError(
-                    f"I/O execution {decision.instance} lacks matching mapping.io record"
-                )
-        for instance_id in sorted(mapped_io):
+        for instance_id, io in sorted(io_by_instance.items()):
             runtime = self._instances[instance_id]
             instruction = deployment.get(instance_id, {})
             entries = self._configure_core(runtime, instruction, active_ports)

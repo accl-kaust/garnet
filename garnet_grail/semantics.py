@@ -1,5 +1,6 @@
 """Garnet-owned semantic templates and native Lassen/Lake encoders."""
 
+import re
 from dataclasses import dataclass
 from typing import Mapping, Tuple
 
@@ -194,10 +195,13 @@ class ControllerContract:
         for field in ("extent", "cycle_stride"):
             result.extend(f"{self.name}_{field}_{index}" for index in range(self.max_dimensions))
         if self.write:
+            result.append(f"{self.name}_write_enable")
             result.extend(f"{self.name}_write_stride_{index}" for index in range(self.max_dimensions))
         if self.read:
+            result.append(f"{self.name}_read_enable")
             result.extend(f"{self.name}_read_stride_{index}" for index in range(self.max_dimensions))
         if self.mux_write:
+            result.append(f"{self.name}_mux_write_enable")
             result.extend(f"{self.name}_mux_write_stride_{index}" for index in range(self.max_dimensions))
         result.extend(f"{self.name}_{field}" for field in self.extras)
         return tuple(result)
@@ -214,10 +218,11 @@ MEMORY_CONTROLLERS = (
         "agg2sram_1", 6, write=True, read=True, mux_write=True,
         extras=("controller_mode", "delay", "agg_read_padding"),
     ),
-    ControllerContract("sram2tb_0", 6, write=True, read=True),
-    ControllerContract("sram2tb_1", 6, write=True, read=True),
+    ControllerContract("sram2tb_0", 6, write=True, read=True, mux_write=True),
+    ControllerContract("sram2tb_1", 6, write=True, read=True, mux_write=True),
     ControllerContract("tb2out_0", 6, read=True, extras=("tb_share",)),
     ControllerContract("tb2out_1", 6, read=True, extras=("tb_share",)),
+    ControllerContract("stencil_valid", 6),
 )
 
 POND_CONTROLLERS = (
@@ -230,34 +235,131 @@ POND_CONTROLLERS = (
 
 def controller_binds(kind):
     contracts = POND_CONTROLLERS if kind == "pond" else MEMORY_CONTROLLERS
-    result = ["mode", "chain_en", "chain_idx"]
+    result = ["stencil_delay", "chain_en", "chain_idx"]
     for contract in contracts:
         result.extend(contract.binds())
     return tuple(result)
 
 
-def controller_component_spec(kind, pins, modes):
-    resources = tuple(Resource(name, "pin", width=width) for name, width in sorted(pins.items()))
-    resources += (Resource("issue", "internal", capacity=1),)
-    pin_names = tuple(name for name, _ in sorted(pins.items()))
-    template = Template(
-        "configure",
-        "exec",
-        "POND" if kind == "pond" else "MEMORY",
-        (),
-        (),
-        (Allocation("issue", at=0),),
-        binds=tuple(
-            Bind(name, "node_parameter", parameter=name)
-            for name in controller_binds(kind)
-        ),
-        attrs={"modes": ",".join(modes)},
+def _mode_port_remap(port_remap, modes):
+    if not isinstance(port_remap, Mapping):
+        raise FabricError("Lake core port remap must be an object")
+    if port_remap and all(isinstance(value, str) for value in port_remap.values()):
+        return port_remap
+    by_name = {str(name).lower(): value for name, value in port_remap.items()}
+    selected = []
+    for mode in modes:
+        mapping = by_name.get(str(mode).lower())
+        if mapping is None:
+            continue
+        if not isinstance(mapping, Mapping):
+            raise FabricError(f"Lake mode {mode} port remap must be an object")
+        selected.append(mapping)
+    if not selected:
+        raise FabricError(f"Lake modes {modes} have no semantic port remap")
+    result = {}
+    for mapping in selected:
+        for semantic, native in mapping.items():
+            if not isinstance(semantic, str) or not isinstance(native, str):
+                raise FabricError("Lake semantic port remap entries must be strings")
+            previous = result.get(semantic)
+            if previous is not None and previous != native:
+                raise FabricError(f"Lake semantic port {semantic} has mode-dependent wiring")
+            result[semantic] = native
+    return result
+
+
+def _resolve_native_port(native, native_ports):
+    if native in native_ports:
+        return native
+    matches = [name for name in native_ports if name.endswith(native)]
+    if len(matches) != 1:
+        raise FabricError(f"Lake semantic port resolves to {len(matches)} native ports: {native}")
+    return matches[0]
+
+
+def controller_component_spec(kind, native_ports, native_to_resource, modes, port_remap):
+    resources = tuple(
+        Resource(native_to_resource[name], "pin", width=width)
+        for name, (_, width) in sorted(native_ports.items())
     )
+    resources += (Resource("issue", "internal", capacity=1),)
+    remap = _mode_port_remap(port_remap, modes)
+    data_ports = {"input": {}, "output": {}}
+    for semantic, candidate in sorted(remap.items()):
+        match = re.fullmatch(r"data_(in|out)(?:_pond)?_([0-9]+)", semantic.lower())
+        if match is None:
+            continue
+        direction = "input" if match.group(1) == "in" else "output"
+        index = int(match.group(2))
+        native = _resolve_native_port(candidate, native_ports)
+        if native_ports[native][0] != direction:
+            raise FabricError(f"Lake semantic port {semantic} has wrong native direction")
+        resource = native_to_resource[native]
+        previous = data_ports[direction].get(index)
+        if previous is not None and previous != resource:
+            raise FabricError(f"Lake semantic data port {semantic} is ambiguous")
+        data_ports[direction][index] = resource
+    stencil_resource = None
+    if kind == "memory" and isinstance(port_remap, Mapping):
+        mappings = [
+            value for value in port_remap.values() if isinstance(value, Mapping)
+        ]
+        for mapping in mappings:
+            for semantic, candidate in mapping.items():
+                if str(semantic).lower() != "stencil_valid":
+                    continue
+                native = _resolve_native_port(candidate, native_ports)
+                if native_ports[native][0] != "output":
+                    raise FabricError("Lake stencil_valid has wrong native direction")
+                resource = native_to_resource[native]
+                if stencil_resource is not None and stencil_resource != resource:
+                    raise FabricError("Lake stencil_valid has mode-dependent wiring")
+                stencil_resource = resource
+    for direction, indexed in data_ports.items():
+        if sorted(indexed) != list(range(len(indexed))):
+            raise FabricError(f"Lake {direction} data port indices must be contiguous from zero")
+    if not data_ports["input"] or not data_ports["output"]:
+        raise FabricError(f"live {kind} mode has no schedulable data input/output ports")
+    bind_contract = tuple(
+        Bind(name, "node_parameter", parameter=name)
+        for name in controller_binds(kind)
+    )
+    templates = []
+    for input_count in range(1, len(data_ports["input"]) + 1):
+        inputs = tuple(
+            (data_ports["input"][index], 0) for index in range(input_count)
+        )
+        for output_count in range(1, len(data_ports["output"]) + 1):
+            data_outputs = tuple(
+                (data_ports["output"][index], 0) for index in range(output_count)
+            )
+            valid_options = (False, True) if stencil_resource is not None else (False,)
+            for with_valid in valid_options:
+                outputs = data_outputs + (
+                    ((stencil_resource, 0),) if with_valid else ()
+                )
+                suffix = "_valid" if with_valid else ""
+                templates.append(
+                    Template(
+                        f"configure_i{input_count}_o{output_count}{suffix}",
+                        "exec",
+                        "POND" if kind == "pond" else "MEMORY",
+                        inputs,
+                        outputs,
+                        (Allocation("issue", at=0),) + tuple(
+                            Allocation(pin, at=offset)
+                            for pin, offset in inputs + outputs
+                        ),
+                        binds=bind_contract,
+                        attrs={"modes": ",".join(modes)},
+                    )
+                )
     return ComponentSpec(
         "GarnetPond" if kind == "pond" else "GarnetMemory",
         resources,
-        (template,),
-        {"native": "Lake.get_bitstream", "ports": ",".join(pin_names)},
+        tuple(templates),
+        {"native": "Lake.get_bitstream", "ports": ",".join(sorted(native_to_resource))},
     )
 
 
@@ -270,13 +372,12 @@ def _deployment_integer(deployment, key, where):
     return value
 
 
-def encode_controller(kind, modes, binds, deployment):
+def encode_controller(kind, binds, deployment):
     contracts = POND_CONTROLLERS if kind == "pond" else MEMORY_CONTROLLERS
-    mode_index = binds["mode"]
-    if mode_index < 0 or mode_index >= len(modes):
-        raise FabricError(
-            f"{kind} mode index {mode_index} is outside live modes 0..{len(modes) - 1}"
-        )
+    stencil_delay = binds["stencil_delay"]
+    if stencil_delay < 0:
+        raise FabricError(f"{kind} stencil_delay must be nonnegative")
+    allowed_deployment = {"init"}
     config = {}
     for contract in contracts:
         prefix = contract.name
@@ -295,30 +396,34 @@ def encode_controller(kind, modes, binds, deployment):
             raise FabricError(f"{prefix} enabled extents must be positive")
         entry = {
             "cycle_starting_addr": [binds[f"{prefix}_cycle_start"]],
-            "cycle_stride": [binds[f"{prefix}_cycle_stride_{index}"] for index in range(dimensions)],
+            "cycle_stride": [
+                binds[f"{prefix}_cycle_stride_{index}"]
+                for index in range(dimensions)
+            ],
             "dimensionality": dimensions,
             "extent": extents,
         }
-        if contract.write:
-            entry["write_data_starting_addr"] = [
-                _deployment_integer(deployment, f"{prefix}_write_start", prefix)
+        for direction, supported in (
+            ("write", contract.write),
+            ("read", contract.read),
+            ("mux_write", contract.mux_write),
+        ):
+            if not supported:
+                continue
+            enabled_direction = binds[f"{prefix}_{direction}_enable"]
+            if enabled_direction not in (0, 1):
+                raise FabricError(f"{prefix}_{direction}_enable must be 0 or 1")
+            if not enabled_direction:
+                continue
+            allowed_deployment.add(f"{prefix}_{direction}_start")
+            entry[f"{direction}_data_starting_addr"] = [
+                _deployment_integer(
+                    deployment, f"{prefix}_{direction}_start", prefix
+                )
             ]
-            entry["write_data_stride"] = [
-                binds[f"{prefix}_write_stride_{index}"] for index in range(dimensions)
-            ]
-        if contract.read:
-            entry["read_data_starting_addr"] = [
-                _deployment_integer(deployment, f"{prefix}_read_start", prefix)
-            ]
-            entry["read_data_stride"] = [
-                binds[f"{prefix}_read_stride_{index}"] for index in range(dimensions)
-            ]
-        if contract.mux_write:
-            entry["mux_write_data_starting_addr"] = [
-                _deployment_integer(deployment, f"{prefix}_mux_write_start", prefix)
-            ]
-            entry["mux_write_data_stride"] = [
-                binds[f"{prefix}_mux_write_stride_{index}"] for index in range(dimensions)
+            entry[f"{direction}_data_stride"] = [
+                binds[f"{prefix}_{direction}_stride_{index}"]
+                for index in range(dimensions)
             ]
         native_extra_names = {
             "controller_mode": "mode",
@@ -329,12 +434,23 @@ def encode_controller(kind, modes, binds, deployment):
         for extra in contract.extras:
             entry[native_extra_names[extra]] = [binds[f"{prefix}_{extra}"]]
         config[prefix] = entry
-    result = {"mode": modes[mode_index]}
+    result = {
+        "mode": "pond" if kind == "pond" else "lake",
+        "stencil_delay": stencil_delay,
+    }
     if config:
         result["config"] = config
-    if binds["chain_en"]:
-        result["chain_en"] = binds["chain_en"]
+    chain_enable = binds["chain_en"]
+    if chain_enable not in (0, 1):
+        raise FabricError("chain_en must be 0 or 1")
+    if chain_enable:
+        result["chain_en"] = chain_enable
         result["chain_idx"] = binds["chain_idx"]
     if "init" in deployment:
         result["init"] = deployment["init"]
+    unknown_deployment = sorted(set(deployment) - allowed_deployment)
+    if unknown_deployment:
+        raise FabricError(
+            f"{kind} deployment has unsupported values {unknown_deployment}"
+        )
     return result

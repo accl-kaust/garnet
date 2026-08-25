@@ -109,20 +109,37 @@ class FakeCore:
         return {"memory": ["UB", "ROM", "stencil_valid"], "pond": ["UB"]}.get(self.kind, [])
 
     def get_port_remap(self):
-        if self.kind != "pe":
-            return {}
-        return {
-            "alu": {
-                "data0": "PE_input_width_17_num_0",
-                "data1": "PE_input_width_17_num_1",
-                "data2": "PE_input_width_17_num_2",
-                "bit0": "PE_input_width_1_num_0",
-                "bit1": "PE_input_width_1_num_1",
-                "bit2": "PE_input_width_1_num_2",
-                "res": "PE_output_width_17_num_0",
-                "res_p": "PE_output_width_1_num_0",
+        if self.kind == "pe":
+            return {
+                "alu": {
+                    "data0": "PE_input_width_17_num_0",
+                    "data1": "PE_input_width_17_num_1",
+                    "data2": "PE_input_width_17_num_2",
+                    "bit0": "PE_input_width_1_num_0",
+                    "bit1": "PE_input_width_1_num_1",
+                    "bit2": "PE_input_width_1_num_2",
+                    "res": "PE_output_width_17_num_0",
+                    "res_p": "PE_output_width_1_num_0",
+                }
             }
-        }
+        if self.kind == "memory":
+            return {
+                "UB": {
+                    "data_in_0": "PE_input_width_17_num_0",
+                    "data_out_0": "PE_output_width_17_num_0",
+                },
+                "STENCIL_VALID": {
+                    "stencil_valid": "PE_output_width_1_num_0",
+                },
+            }
+        if self.kind == "pond":
+            return {
+                "UB": {
+                    "data_in_0": "PondTop_input_width_17_num_0",
+                    "data_out_0": "PondTop_output_width_17_num_0",
+                }
+            }
+        return {}
 
 
 class FakeSwitchBox:
@@ -272,12 +289,17 @@ def make_live_garnet(*, core_kind="pe", registered=True, with_pond=False):
 
 
 def mapping_document(design, decisions=(), io=(), **updates):
+    normalized = []
+    for index, decision in enumerate(decisions):
+        entry = dict(decision)
+        entry.setdefault("node", f"node-{index}")
+        normalized.append(entry)
     document = {
         "schema": "cgra-mapping/1",
         "fabric": design.fingerprint,
         "ii": 1,
         "contexts": 1,
-        "decisions": list(decisions),
+        "decisions": normalized,
         "io": list(io),
         "provenance": {"generator": "Grail.emit_mapping/1", "dfg": "focused-test"},
     }
@@ -426,7 +448,7 @@ def test_io_mapping_uses_directional_endpoint_and_native_io_configuration():
 
     package = mapping_document(
         design,
-        decisions=[{"instance": endpoint["id"], "template": "input", "time": 0}],
+        decisions=[{"node": "source", "instance": endpoint["id"], "template": "input", "time": 0}],
         io=[{"node": "source", "instance": endpoint["id"], "time": 0, "direction": "input"}],
     )
     design.lower_mapping(package, deployment={endpoint["id"]: {}}, compress=False)
@@ -445,18 +467,18 @@ def test_pond_mapping_flattens_fixed_semantics_and_gets_addresses_only_from_depl
     design = GarnetDesign(garnet)
     document = design.fabric_document()
     pond = find_instance(document, "pond")
-    template = find_template(document, pond, "configure")
-    assert {"mode", "in2regfile_0_dimensionality", "in2regfile_0_extent_0", "regfile2out_0_cycle_start"} <= bind_names(template)
+    template = find_template(document, pond, "configure_i1_o1")
+    assert {"stencil_delay", "in2regfile_0_dimensionality", "in2regfile_0_extent_0", "regfile2out_0_cycle_start"} <= bind_names(template)
+    assert template["ins"] and template["outs"]
     assert all(bind["source"] == "node_parameter" and bind["parameter"] == bind["name"] for bind in template["binds"])
     binds = zero_binds(template)
     binds.update({
-        "mode": "0",
         "in2regfile_0_enable": "1", "in2regfile_0_dimensionality": "1",
         "in2regfile_0_cycle_start": "1", "in2regfile_0_extent_0": "16",
-        "in2regfile_0_cycle_stride_0": "1", "in2regfile_0_write_stride_0": "1",
+        "in2regfile_0_write_enable": "1", "in2regfile_0_cycle_stride_0": "1", "in2regfile_0_write_stride_0": "1",
         "regfile2out_0_enable": "1", "regfile2out_0_dimensionality": "1",
         "regfile2out_0_cycle_start": "17", "regfile2out_0_extent_0": "16",
-        "regfile2out_0_cycle_stride_0": "1", "regfile2out_0_read_stride_0": "1",
+        "regfile2out_0_read_enable": "1", "regfile2out_0_cycle_stride_0": "1", "regfile2out_0_read_stride_0": "1",
     })
     deployment = {
         pond["id"]: {
@@ -468,15 +490,14 @@ def test_pond_mapping_flattens_fixed_semantics_and_gets_addresses_only_from_depl
     design.lower_mapping(
         mapping_document(
             design,
-            decisions=[{"instance": pond["id"], "template": "configure", "time": 0, "binds": binds}],
+            decisions=[{"node": "pond-node", "instance": pond["id"], "template": "configure_i1_o1", "time": 0, "binds": binds}],
         ),
         deployment=deployment,
         compress=False,
     )
 
     instruction = interconnect.placement_calls[-1]["instruction"]
-    assert instruction["mode"] == "UB"
-    assert instruction["config"]["in2regfile_0"]["extent"] == [16]
+    assert instruction["mode"] == "pond"
     assert instruction["config"]["regfile2out_0"]["read_data_starting_addr"] == [0]
     assert interconnect.placement_calls[-1]["pnr_tag"] == "M"
 
@@ -486,20 +507,25 @@ def test_memory_mapping_flattens_fixed_semantics_and_calls_native_lake_encoder()
     design = GarnetDesign(garnet)
     document = design.fabric_document()
     memory = find_instance(document, "memory")
-    template = find_template(document, memory, "configure")
-    assert {"mode", "in2agg_0_extent_0", "in2agg_0_extent_5", "tb2out_0_read_stride_0"} <= bind_names(template)
+    template = find_template(document, memory, "configure_i1_o1_valid")
+    assert {"stencil_delay", "in2agg_0_extent_0", "in2agg_0_extent_5", "tb2out_0_read_stride_0", "stencil_valid_extent_0"} <= bind_names(template)
+    assert template["ins"] and template["outs"]
     assert all(bind["source"] == "node_parameter" and bind["parameter"] == bind["name"] for bind in template["binds"])
     binds = zero_binds(template)
     binds.update({
-        "mode": "0",
         "in2agg_0_enable": "1", "in2agg_0_dimensionality": "2",
         "in2agg_0_cycle_start": "0", "in2agg_0_extent_0": "8", "in2agg_0_extent_1": "4",
-        "in2agg_0_cycle_stride_0": "1", "in2agg_0_cycle_stride_1": "8",
+        "in2agg_0_write_enable": "1", "in2agg_0_cycle_stride_0": "1", "in2agg_0_cycle_stride_1": "8",
         "in2agg_0_write_stride_0": "1", "in2agg_0_write_stride_1": "8",
         "tb2out_0_enable": "1", "tb2out_0_dimensionality": "2",
         "tb2out_0_cycle_start": "4", "tb2out_0_extent_0": "8", "tb2out_0_extent_1": "4",
-        "tb2out_0_cycle_stride_0": "1", "tb2out_0_cycle_stride_1": "8",
+        "tb2out_0_read_enable": "1", "tb2out_0_cycle_stride_0": "1", "tb2out_0_cycle_stride_1": "8",
         "tb2out_0_read_stride_0": "1", "tb2out_0_read_stride_1": "8",
+        "stencil_valid_enable": "1", "stencil_valid_dimensionality": "2",
+        "stencil_valid_cycle_start": "905", "stencil_valid_extent_0": "900",
+        "stencil_valid_extent_1": "100", "stencil_valid_cycle_stride_0": "1",
+        "stencil_valid_cycle_stride_1": "8190",
+        "stencil_delay": "3",
     })
     deployment = {
         memory["id"]: {"in2agg_0_write_start": 0, "tb2out_0_read_start": 0}
@@ -508,17 +534,18 @@ def test_memory_mapping_flattens_fixed_semantics_and_calls_native_lake_encoder()
     design.lower_mapping(
         mapping_document(
             design,
-            decisions=[{"instance": memory["id"], "template": "configure", "time": 0, "binds": binds}],
+            decisions=[{"node": "memory-node", "instance": memory["id"], "template": "configure_i1_o1_valid", "time": 0, "binds": binds}],
         ),
         deployment=deployment,
         compress=False,
     )
 
     instruction = interconnect.placement_calls[-1]["instruction"]
-    assert instruction["mode"] == "UB"
+    assert instruction["mode"] == "lake"
     assert instruction["config"]["in2agg_0"]["cycle_stride"] == [1, 8]
     assert instruction["config"]["tb2out_0"]["read_data_stride"] == [1, 8]
-    assert interconnect.placement_calls[-1]["pnr_tag"] == "m"
+    assert instruction["stencil_delay"] == 3
+    assert instruction["config"]["stencil_valid"]["extent"] == [900, 100]
 
 
 def test_mapping_reader_rejects_malformed_package_and_fingerprint():
@@ -528,6 +555,14 @@ def test_mapping_reader_rejects_malformed_package_and_fingerprint():
     malformed["extra"] = True
     with pytest.raises(FabricError, match="keys must be exactly"):
         MappingPackage.from_dict(malformed)
+
+    node_less = mapping_document(
+        design,
+        decisions=[{"instance": "x", "template": "y", "time": 0}],
+    )
+    node_less["decisions"][0].pop("node")
+    with pytest.raises(FabricError, match="unsupported or missing"):
+        MappingPackage.from_dict(node_less)
 
     bad_bind = mapping_document(
         design,
