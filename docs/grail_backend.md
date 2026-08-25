@@ -1,0 +1,68 @@
+# Grail architecture bridge
+
+`garnet_grail` exports the schedulable data plane of a live, elaborated Garnet
+interconnect as `cgra-fabric/1`, then lowers a matching `cgra-mapping/1` package
+through Garnet's native route and core encoders.
+
+## Export
+
+```python
+from garnet import Garnet
+from garnet_grail import GarnetDesign
+
+chip = Garnet(...)
+design = GarnetDesign(chip)
+design.write_fabric("garnet.fabric.json")
+```
+
+A live `Garnet` is the sole architecture authority. The bridge does not reopen
+`design_top.json` and does not infer architecture from packed configurations.
+It walks every available Canal graph, tile circuit, core, and additional core.
+The exported fingerprint covers the structural `fabric` object; `meta` and
+`tech` are descriptive and do not affect it.
+
+The ready/valid graph's 17-bit native links represent a 16-bit schedulable
+payload. The bridge records both widths and exports payload width 16. The
+predicate graph remains width 1. Route instances cover core ports, switch-box
+nodes, connection-box ports, register muxes, and pipeline registers. A route
+into a pipeline register has one-cycle latency; other routes have zero-cycle
+latency.
+
+## Direct binds
+
+Every direct bind declares its source explicitly:
+
+```json
+{"name": "value", "source": "node_literal"}
+{"name": "in2agg_0_extent_0", "source": "node_parameter", "parameter": "in2agg_0_extent_0"}
+```
+
+Mapping decisions still provide bind values as decimal strings keyed by bind
+name. PE `CONST` and `LUT` use `node_literal`. Lake memory and pond controller
+parameters use `node_parameter`; there is no literal fallback.
+
+Fixed controller vectors are flattened to stable scalar names. Unused
+controllers and dimensions are disabled with their `*_enable` and
+`*_dimensionality` binds. Unsupported operations and unknown, missing, or
+extra binds fail before native configuration is generated.
+
+## Lowering
+
+```python
+mapping = json.load(open("mapping.json"))
+native = design.lower_mapping(mapping, deployment=deployment)
+design.write_bitstream("out.bs", native, glb_tile_mem_size=256 * 1024)
+```
+
+Lowering requires the mapping fingerprint and context count to match the live
+fabric. It validates every instance, template, time, pin, and bind, then uses
+`Interconnect.get_node_bitstream_config`, `configure_placement`,
+`get_skip_addr`, and the normal Garnet bitstream writer. Conflicting writes to
+one configuration address are rejected; identical writes are deduplicated.
+
+`deployment` is an explicit target-side dictionary keyed by mapped instance
+ID. It carries physical facts which are deliberately outside mapping binds:
+Lake local-buffer `*_write_start`, `*_read_start`, and `*_mux_write_start`
+addresses, plus optional variable-length SRAM `init` content. Controllers,
+configuration addresses, packed words, bitstream compression, and launch
+policy never enter `cgra-fabric/1` or `cgra-mapping/1`.

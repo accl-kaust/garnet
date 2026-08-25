@@ -1,0 +1,563 @@
+import sys
+from enum import Enum
+from types import ModuleType, SimpleNamespace
+
+import pytest
+
+from garnet_grail import FabricError, GarnetDesign, MappingPackage
+
+
+class SwitchBoxSide(Enum):
+    NORTH = 3
+    SOUTH = 1
+    EAST = 0
+    WEST = 2
+
+
+class SwitchBoxIO(Enum):
+    SB_IN = 0
+    SB_OUT = 1
+
+
+class Node:
+    def __init__(self, x, y, width):
+        self.x = x
+        self.y = y
+        self.width = width
+        self._out = []
+        self._in = []
+
+    def add_edge(self, other):
+        self._out.append(other)
+        other._in.append(self)
+
+    def __iter__(self):
+        return iter(self._out)
+
+    def get_conn_in(self):
+        return list(self._in)
+
+
+class PortNode(Node):
+    def __init__(self, name, x, y, width):
+        super().__init__(x, y, width)
+        self.name = name
+
+
+class SwitchBoxNode(Node):
+    def __init__(self, x, y, track, width, side, io):
+        super().__init__(x, y, width)
+        self.track = track
+        self.side = side
+        self.io = io
+
+
+class RegisterNode(Node):
+    def __init__(self, name, x, y, track, width):
+        super().__init__(x, y, width)
+        self.name = name
+        self.track = track
+
+
+class RegisterMuxNode(Node):
+    def __init__(self, x, y, track, width, side):
+        super().__init__(x, y, width)
+        self.track = track
+        self.side = side
+        self.name = f"{side.value}_{track}"
+
+
+class FakePort:
+    def __init__(self, name):
+        self._name = name
+
+    def qualified_name(self):
+        return self._name
+
+
+class FakeTag:
+    def __init__(self, name):
+        self.tag_name = name
+
+
+class FakeCore:
+    def __init__(self, kind, inputs, outputs):
+        self.kind = kind
+        self._inputs = [FakePort(name) for name in inputs]
+        self._outputs = [FakePort(name) for name in outputs]
+        self.ready_valid = True
+        self.new_pond = kind == "pond"
+
+    def inputs(self):
+        return list(self._inputs)
+
+    def outputs(self):
+        return list(self._outputs)
+
+    def name(self):
+        return {"pe": "PE", "memory": "MemCore", "pond": "PondCore", "io": "IOCoreReadyValid"}[self.kind]
+
+    def pnr_info(self):
+        return {
+            "pe": FakeTag("p"),
+            "memory": FakeTag("m"),
+            "pond": FakeTag("M"),
+            "io": [FakeTag("I"), FakeTag("i")],
+        }[self.kind]
+
+    def get_modes_supported(self):
+        return {"memory": ["UB", "ROM", "stencil_valid"], "pond": ["UB"]}.get(self.kind, [])
+
+    def get_port_remap(self):
+        if self.kind != "pe":
+            return {}
+        return {
+            "alu": {
+                "data0": "PE_input_width_17_num_0",
+                "data1": "PE_input_width_17_num_1",
+                "data2": "PE_input_width_17_num_2",
+                "bit0": "PE_input_width_1_num_0",
+                "bit1": "PE_input_width_1_num_1",
+                "bit2": "PE_input_width_1_num_2",
+                "res": "PE_output_width_17_num_0",
+                "res_p": "PE_output_width_1_num_0",
+            }
+        }
+
+
+class FakeSwitchBox:
+    def __init__(self, nodes):
+        self._nodes = [node for node in nodes if isinstance(node, SwitchBoxNode)]
+        self.registers = {node.name: node for node in nodes if isinstance(node, RegisterNode)}
+        self.reg_muxs = {node.name: node for node in nodes if isinstance(node, RegisterMuxNode)}
+
+    def get_all_sbs(self):
+        return list(self._nodes)
+
+
+class FakeGraphTile:
+    def __init__(self, x, y, core, nodes, inputs, outputs, additional_cores=()):
+        self.x = x
+        self.y = y
+        self.core = core
+        self.additional_cores = [(item, None) for item in additional_cores]
+        self.ports = {node.name: node for node in nodes if isinstance(node, PortNode)}
+        self.inputs = set(inputs)
+        self.outputs = set(outputs)
+        self.switchbox = FakeSwitchBox(nodes)
+
+
+class FakeGraph:
+    def __init__(self, width, tiles):
+        self.bit_width = width
+        self._tiles = {(tile.x, tile.y): tile for tile in tiles}
+
+    def __iter__(self):
+        return iter(self._tiles)
+
+    def __getitem__(self, coord):
+        return self._tiles[coord]
+
+    def is_original_tile(self, x, y):
+        return (x, y) in self._tiles
+
+
+class FakeTileCircuit:
+    def __init__(self, core, additional_cores=()):
+        self.core = core
+        self.additional_cores = list(additional_cores)
+
+
+class FakeInterconnect:
+    def __init__(self, graphs, tile_circuits):
+        self._graphs = graphs
+        self.tile_circuits = tile_circuits
+        self.route_configs = {}
+        self.route_calls = []
+        self.placement_calls = []
+        self.placement_results = {}
+
+    def get_bit_widths(self):
+        return list(self._graphs)
+
+    def get_graph(self, width):
+        return self._graphs[width]
+
+    def get_node_bitstream_config(self, source, destination):
+        self.route_calls.append((source, destination))
+        return list(self.route_configs.get((source, destination), [(0x1000 + len(self.route_calls), 1)]))
+
+    def configure_placement(
+        self,
+        x,
+        y,
+        instruction,
+        node_name=None,
+        pnr_tag=None,
+        node_num=None,
+        active_core_ports=None,
+        **kwargs,
+    ):
+        self.placement_calls.append(
+            {
+                "x": x,
+                "y": y,
+                "instruction": instruction,
+                "node_name": node_name,
+                "pnr_tag": pnr_tag,
+                "node_num": node_num,
+                "active_core_ports": active_core_ports,
+            }
+        )
+        return list(self.placement_results.get((x, y, pnr_tag), [(0x2000 + len(self.placement_calls), 2)]))
+
+    def get_skip_addr(self):
+        return {0xDEAD}
+
+
+class FakeGarnet:
+    def __init__(self, interconnect):
+        self.interconnect = interconnect
+        self.width = 3
+        self.height = 1
+        self.ready_valid = True
+        self.io_sides = ["North"]
+
+
+def _tile_network(core, width, *, registered=False, predicate=False, x=0, additional=()):
+    suffix = "1" if predicate else "17"
+    output = PortNode(f"PE_output_width_{suffix}_num_0", x, 0, width)
+    sb_out = SwitchBoxNode(x, 0, 0, width, SwitchBoxSide.EAST, SwitchBoxIO.SB_OUT)
+    sb_in = SwitchBoxNode(x, 0, 0, width, SwitchBoxSide.WEST, SwitchBoxIO.SB_IN)
+    output.add_edge(sb_out)
+    nodes = [output, sb_out, sb_in]
+    if predicate:
+        alternate = PortNode("predicate_alternate_source", x, 0, width)
+        alternate.add_edge(sb_out)
+        nodes.append(alternate)
+    if registered:
+        register = RegisterNode("T0_EAST", x, 0, 0, width)
+        mux = RegisterMuxNode(x, 0, 0, width, SwitchBoxSide.EAST)
+        sb_out.add_edge(register)
+        sb_out.add_edge(mux)
+        register.add_edge(mux)
+        mux.add_edge(sb_in)
+        nodes.extend([register, mux])
+    else:
+        sb_out.add_edge(sb_in)
+    return (
+        FakeGraphTile(x, 0, core, nodes, inputs=(), outputs=(output.name,), additional_cores=additional),
+        nodes,
+    )
+
+
+def make_live_garnet(*, core_kind="pe", registered=True, with_pond=False):
+    core = FakeCore(
+        core_kind,
+        inputs=(
+            "PE_input_width_17_num_0", "PE_input_width_17_num_1", "PE_input_width_17_num_2",
+            "PE_input_width_1_num_0", "PE_input_width_1_num_1", "PE_input_width_1_num_2",
+        ),
+        outputs=("PE_output_width_17_num_0", "PE_output_width_1_num_0"),
+    )
+    pond = FakeCore("pond", ("PondTop_input_width_17_num_0",), ("PondTop_output_width_17_num_0",)) if with_pond else None
+    wide_tile, wide_nodes = _tile_network(core, 17, registered=registered, additional=(() if pond is None else (pond,)))
+    bit_tile, bit_nodes = _tile_network(core, 1, predicate=True)
+    graphs = {1: FakeGraph(1, [bit_tile]), 17: FakeGraph(17, [wide_tile])}
+    interconnect = FakeInterconnect(
+        graphs,
+        {(0, 0): FakeTileCircuit(core, () if pond is None else (pond,))},
+    )
+    return FakeGarnet(interconnect), interconnect, wide_nodes, bit_nodes
+
+
+def mapping_document(design, decisions=(), io=(), **updates):
+    document = {
+        "schema": "cgra-mapping/1",
+        "fabric": design.fingerprint,
+        "ii": 1,
+        "contexts": 1,
+        "decisions": list(decisions),
+        "io": list(io),
+        "provenance": {"generator": "Grail.emit_mapping/1", "dfg": "focused-test"},
+    }
+    document.update(updates)
+    return document
+
+
+def find_instance(document, kind, **attrs):
+    return next(
+        item for item in document["instances"]
+        if item["attrs"].get("native_kind") == kind
+        and all(item["attrs"].get(key) == value for key, value in attrs.items())
+    )
+
+
+def find_template(document, instance, template):
+    return next(
+        item for item in document["types"][instance["type"]]["templates"]
+        if item["id"] == template
+    )
+
+
+def bind_names(template):
+    return {bind["name"] for bind in template.get("binds", [])}
+
+
+def zero_binds(template):
+    return {name: "0" for name in bind_names(template)}
+
+
+@pytest.fixture
+def fake_lassen(monkeypatch):
+    asm = ModuleType("lassen.asm")
+    asm.Mode_t = SimpleNamespace(CONST="CONST")
+    names = (
+        "add", "sub", "umult0", "smult0", "lsl", "lsr", "asr", "and_", "or_", "xor",
+        "sel", "abs", "umin", "umax", "smin", "smax", "eq", "ne", "ult", "ule", "ugt",
+        "uge", "slt", "sle", "sgt", "sge", "fp_add", "fp_mul", "muladd", "const", "lut",
+    )
+    for name in names:
+        setattr(asm, name, lambda *args, _name=name, **kwargs: (_name, args, kwargs))
+    lassen = ModuleType("lassen")
+    lassen.asm = asm
+    monkeypatch.setitem(sys.modules, "lassen", lassen)
+    monkeypatch.setitem(sys.modules, "lassen.asm", asm)
+    return asm
+
+
+def test_live_graph_emits_complete_conformant_fabric_with_distinct_bit_and_data_networks():
+    garnet, _, wide_nodes, bit_nodes = make_live_garnet()
+    design = GarnetDesign(garnet)
+    document = design.fabric_document()
+
+    assert document["schema"] == "cgra-fabric/1"
+    assert document["meta"]["context_count"] == 1
+    assert document["meta"]["fingerprint"] == design.fingerprint
+    assert document["attrs"]["context_count"] == 1
+    assert {
+        item["attrs"]["network_width"] for item in document["instances"]
+        if item["attrs"].get("native_kind") == "route"
+    } == {1, 16}
+    assert any(item["attrs"].get("native_width") == 17 for item in document["instances"])
+    route_instances = [item for item in document["instances"] if item["attrs"].get("native_kind") == "route"]
+    assert len(route_instances) == len(wide_nodes) + len(bit_nodes)
+    assert all(
+        template["role"] == "route" and len(template["ins"]) == len(template["outs"]) == 1
+        for instance in route_instances
+        for template in document["types"][instance["type"]]["templates"]
+    )
+    pins = [pin for net in document["nets"] for pin in net["pins"]]
+    assert len(pins) == len(set(pins))
+    assert GarnetDesign(garnet).fingerprint == design.fingerprint
+
+
+def test_pe_mapping_uses_lassen_instruction_and_native_placement_encoder(fake_lassen):
+    garnet, interconnect, _, _ = make_live_garnet(registered=False)
+    design = GarnetDesign(garnet)
+    document = design.fabric_document()
+    pe = find_instance(document, "pe")
+    find_template(document, pe, "add")
+
+    package = mapping_document(
+        design,
+        decisions=[{"instance": pe["id"], "template": "add", "time": 0}],
+    )
+    result = design.lower_mapping(package, compress=False)
+
+    call = interconnect.placement_calls[-1]
+    assert call["instruction"][0] == "add"
+    assert call["pnr_tag"] == "p"
+    assert call["active_core_ports"][f"p{call['node_num']}"]
+    assert result.bitstream == ((0x2001, 2),)
+
+
+def test_predicate_route_resolves_the_native_one_bit_edge():
+    garnet, interconnect, _, bit_nodes = make_live_garnet(registered=False)
+    design = GarnetDesign(garnet)
+    document = design.fabric_document()
+    destination = next(node for node in bit_nodes if isinstance(node, SwitchBoxNode) and node.io is SwitchBoxIO.SB_OUT)
+    route_instance, template_id = design.fabric_ids_for_edge(bit_nodes[0], destination)
+
+    design.lower_mapping(
+        mapping_document(design, decisions=[{"instance": route_instance, "template": template_id, "time": 0}]),
+        compress=False,
+    )
+
+    assert interconnect.route_calls == [(bit_nodes[0], destination)]
+    instance = next(item for item in document["instances"] if item["id"] == route_instance)
+    assert instance["attrs"]["network_width"] == 1
+
+
+def test_registered_track_route_declares_and_lowers_one_cycle_timing():
+    garnet, interconnect, wide_nodes, _ = make_live_garnet(registered=True)
+    design = GarnetDesign(garnet)
+    document = design.fabric_document()
+    register = next(node for node in wide_nodes if isinstance(node, RegisterNode))
+    mux = next(node for node in wide_nodes if isinstance(node, RegisterMuxNode))
+    source = register.get_conn_in()[0]
+    register_instance, register_template = design.fabric_ids_for_edge(source, register)
+    mux_instance, mux_template = design.fabric_ids_for_edge(register, mux)
+    instance = next(item for item in document["instances"] if item["id"] == register_instance)
+
+    assert find_template(document, instance, register_template)["outs"] == [["out", 1]]
+    design.lower_mapping(
+        mapping_document(
+            design,
+            decisions=[
+                {"instance": register_instance, "template": register_template, "time": 7},
+                {"instance": mux_instance, "template": mux_template, "time": 8},
+            ],
+        ),
+        compress=False,
+    )
+    assert interconnect.route_calls == [(register, mux)]
+
+
+def test_io_mapping_uses_directional_endpoint_and_native_io_configuration():
+    io = FakeCore("io", ("f2io_17", "f2io_1"), ("io2f_17", "io2f_1"))
+    input_port = PortNode("io2f_17", 0, 0, 17)
+    output_port = PortNode("f2io_17", 0, 0, 17)
+    tile = FakeGraphTile(0, 0, io, [input_port, output_port], inputs=("f2io_17",), outputs=("io2f_17",))
+    interconnect = FakeInterconnect({17: FakeGraph(17, [tile])}, {(0, 0): FakeTileCircuit(io)})
+    design = GarnetDesign(FakeGarnet(interconnect))
+    document = design.fabric_document()
+    endpoint = find_instance(document, "io", direction="input")
+
+    package = mapping_document(
+        design,
+        decisions=[{"instance": endpoint["id"], "template": "input", "time": 0}],
+        io=[{"node": "source", "instance": endpoint["id"], "time": 0, "direction": "input"}],
+    )
+    design.lower_mapping(package, deployment={endpoint["id"]: {}}, compress=False)
+
+    assert interconnect.placement_calls[-1]["pnr_tag"] == "I"
+    wrong = mapping_document(
+        design,
+        io=[{"node": "sink", "instance": endpoint["id"], "time": 0, "direction": "output"}],
+    )
+    with pytest.raises(FabricError, match="non-output"):
+        design.lower_mapping(wrong, compress=False)
+
+
+def test_pond_mapping_flattens_fixed_semantics_and_gets_addresses_only_from_deployment():
+    garnet, interconnect, _, _ = make_live_garnet(with_pond=True)
+    design = GarnetDesign(garnet)
+    document = design.fabric_document()
+    pond = find_instance(document, "pond")
+    template = find_template(document, pond, "configure")
+    assert {"mode", "in2regfile_0_dimensionality", "in2regfile_0_extent_0", "regfile2out_0_cycle_start"} <= bind_names(template)
+    assert all(bind["source"] == "node_parameter" and bind["parameter"] == bind["name"] for bind in template["binds"])
+    binds = zero_binds(template)
+    binds.update({
+        "mode": "0",
+        "in2regfile_0_enable": "1", "in2regfile_0_dimensionality": "1",
+        "in2regfile_0_cycle_start": "1", "in2regfile_0_extent_0": "16",
+        "in2regfile_0_cycle_stride_0": "1", "in2regfile_0_write_stride_0": "1",
+        "regfile2out_0_enable": "1", "regfile2out_0_dimensionality": "1",
+        "regfile2out_0_cycle_start": "17", "regfile2out_0_extent_0": "16",
+        "regfile2out_0_cycle_stride_0": "1", "regfile2out_0_read_stride_0": "1",
+    })
+    deployment = {
+        pond["id"]: {
+            "in2regfile_0_write_start": 0,
+            "regfile2out_0_read_start": 0,
+        }
+    }
+
+    design.lower_mapping(
+        mapping_document(
+            design,
+            decisions=[{"instance": pond["id"], "template": "configure", "time": 0, "binds": binds}],
+        ),
+        deployment=deployment,
+        compress=False,
+    )
+
+    instruction = interconnect.placement_calls[-1]["instruction"]
+    assert instruction["mode"] == "UB"
+    assert instruction["config"]["in2regfile_0"]["extent"] == [16]
+    assert instruction["config"]["regfile2out_0"]["read_data_starting_addr"] == [0]
+    assert interconnect.placement_calls[-1]["pnr_tag"] == "M"
+
+
+def test_memory_mapping_flattens_fixed_semantics_and_calls_native_lake_encoder():
+    garnet, interconnect, _, _ = make_live_garnet(core_kind="memory", registered=False)
+    design = GarnetDesign(garnet)
+    document = design.fabric_document()
+    memory = find_instance(document, "memory")
+    template = find_template(document, memory, "configure")
+    assert {"mode", "in2agg_0_extent_0", "in2agg_0_extent_5", "tb2out_0_read_stride_0"} <= bind_names(template)
+    assert all(bind["source"] == "node_parameter" and bind["parameter"] == bind["name"] for bind in template["binds"])
+    binds = zero_binds(template)
+    binds.update({
+        "mode": "0",
+        "in2agg_0_enable": "1", "in2agg_0_dimensionality": "2",
+        "in2agg_0_cycle_start": "0", "in2agg_0_extent_0": "8", "in2agg_0_extent_1": "4",
+        "in2agg_0_cycle_stride_0": "1", "in2agg_0_cycle_stride_1": "8",
+        "in2agg_0_write_stride_0": "1", "in2agg_0_write_stride_1": "8",
+        "tb2out_0_enable": "1", "tb2out_0_dimensionality": "2",
+        "tb2out_0_cycle_start": "4", "tb2out_0_extent_0": "8", "tb2out_0_extent_1": "4",
+        "tb2out_0_cycle_stride_0": "1", "tb2out_0_cycle_stride_1": "8",
+        "tb2out_0_read_stride_0": "1", "tb2out_0_read_stride_1": "8",
+    })
+    deployment = {
+        memory["id"]: {"in2agg_0_write_start": 0, "tb2out_0_read_start": 0}
+    }
+
+    design.lower_mapping(
+        mapping_document(
+            design,
+            decisions=[{"instance": memory["id"], "template": "configure", "time": 0, "binds": binds}],
+        ),
+        deployment=deployment,
+        compress=False,
+    )
+
+    instruction = interconnect.placement_calls[-1]["instruction"]
+    assert instruction["mode"] == "UB"
+    assert instruction["config"]["in2agg_0"]["cycle_stride"] == [1, 8]
+    assert instruction["config"]["tb2out_0"]["read_data_stride"] == [1, 8]
+    assert interconnect.placement_calls[-1]["pnr_tag"] == "m"
+
+
+def test_mapping_reader_rejects_malformed_package_and_fingerprint():
+    garnet, _, _, _ = make_live_garnet()
+    design = GarnetDesign(garnet)
+    malformed = mapping_document(design)
+    malformed["extra"] = True
+    with pytest.raises(FabricError, match="keys must be exactly"):
+        MappingPackage.from_dict(malformed)
+
+    bad_bind = mapping_document(
+        design,
+        decisions=[{"instance": "x", "template": "y", "time": 0, "binds": {"value": "0x10"}}],
+    )
+    with pytest.raises(FabricError, match="decimal string"):
+        MappingPackage.from_dict(bad_bind)
+
+    with pytest.raises(FabricError, match="does not match"):
+        design.lower_mapping(mapping_document(design, fabric="sha256:" + "0" * 64), compress=False)
+
+
+def test_conflicting_native_configuration_writes_fail_explicitly():
+    garnet, interconnect, wide_nodes, _ = make_live_garnet(registered=True)
+    design = GarnetDesign(garnet)
+    configurable = []
+    for destination in wide_nodes:
+        for source in destination.get_conn_in():
+            if len(destination.get_conn_in()) > 1:
+                configurable.append((source, destination, *design.fabric_ids_for_edge(source, destination)))
+    first, second = configurable[:2]
+    interconnect.route_configs[(first[0], first[1])] = [(0xCAFE, 1)]
+    interconnect.route_configs[(second[0], second[1])] = [(0xCAFE, 2)]
+
+    package = mapping_document(
+        design,
+        decisions=[
+            {"instance": first[2], "template": first[3], "time": 0},
+            {"instance": second[2], "template": second[3], "time": 0},
+        ],
+    )
+    with pytest.raises(FabricError, match="conflicting native configuration"):
+        design.lower_mapping(package, compress=False)
