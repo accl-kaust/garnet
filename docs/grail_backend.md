@@ -66,13 +66,14 @@ time, pin, and bind, then uses `Interconnect.get_node_bitstream_config`,
 Conflicting writes to one configuration address are rejected; identical writes
 are deduplicated.
 
-`deployment` is an explicit target-side dictionary keyed by mapped fabric
-instance ID. The mandatory decision `node` lets the integration associate
-source metadata with that physical instance directly; signature matching and
-sidecar inference are prohibited. Deployment carries physical facts
-deliberately outside mapping binds: Lake local-buffer `*_write_start`,
-`*_read_start`, and `*_mux_write_start` addresses, plus optional
-variable-length SRAM `init` content.
+`deployment` is an explicit target-side dictionary keyed by the mandatory
+source DFG `decision.node` (or `mapping.io.node`), never by a physical fabric
+instance. This direct association prohibits signature matching and sidecar
+inference. Deployment carries physical facts deliberately outside mapping
+binds: Lake local-buffer `*_write_start`, `*_read_start`, and
+`*_mux_write_start` addresses, plus optional variable-length SRAM `init`
+content. Legacy Pond rejects combining `init` with controller configuration
+because its native preload path discards the controller configuration.
 Controller and buffer names, configuration addresses, packed words, bitstream
 compression, and launch policy never enter `cgra-fabric/1` or
 `cgra-mapping/1`.

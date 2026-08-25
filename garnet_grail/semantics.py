@@ -372,11 +372,20 @@ def _deployment_integer(deployment, key, where):
     return value
 
 
-def encode_controller(kind, binds, deployment):
+def encode_controller(kind, binds, deployment, *, input_count, output_count):
     contracts = POND_CONTROLLERS if kind == "pond" else MEMORY_CONTROLLERS
     stencil_delay = binds["stencil_delay"]
     if stencil_delay < 0:
         raise FabricError(f"{kind} stencil_delay must be nonnegative")
+    if (
+        isinstance(input_count, bool)
+        or not isinstance(input_count, int)
+        or input_count < 1
+        or isinstance(output_count, bool)
+        or not isinstance(output_count, int)
+        or output_count < 1
+    ):
+        raise FabricError("controller port counts must be positive integers")
     allowed_deployment = {"init"}
     config = {}
     for contract in contracts:
@@ -384,6 +393,15 @@ def encode_controller(kind, binds, deployment):
         enabled = binds[f"{prefix}_enable"]
         if enabled not in (0, 1):
             raise FabricError(f"{prefix}_enable must be 0 or 1")
+        match = re.search(r"_([0-9]+)$", prefix)
+        if kind == "pond" and enabled and match is not None:
+            index = int(match.group(1))
+            direction = "input" if prefix.startswith("in2regfile") else "output"
+            limit = input_count if direction == "input" else output_count
+            if index >= limit:
+                raise FabricError(
+                    f"{kind} {prefix} enables disconnected {direction} port {index}"
+                )
         if not enabled:
             continue
         dimensions = binds[f"{prefix}_dimensionality"]

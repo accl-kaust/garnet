@@ -241,6 +241,8 @@ class GarnetDesign:
                 continue
             for port in method():
                 name = cls._port_name(port)
+                if not cls._schedulable_port(name):
+                    continue
                 width = cls._port_width(port, name)
                 if width is None:
                     continue
@@ -734,12 +736,12 @@ class GarnetDesign:
         if deployment is None:
             return {}
         if not isinstance(deployment, Mapping):
-            raise TypeError("deployment must be a mapping keyed by fabric instance ID")
+            raise TypeError("deployment must be a mapping keyed by DFG node ID")
         result = {}
-        for instance, values in deployment.items():
-            if not isinstance(instance, str) or not instance or not isinstance(values, Mapping):
-                raise FabricError("deployment entries must map nonempty instance IDs to objects")
-            result[instance] = dict(values)
+        for node, values in deployment.items():
+            if not isinstance(node, str) or not node or not isinstance(values, Mapping):
+                raise FabricError("deployment entries must map nonempty DFG node IDs to objects")
+            result[node] = dict(values)
         return result
 
     @staticmethod
@@ -800,11 +802,15 @@ class GarnetDesign:
                     order.append(address)
         return [(address, values[address]) for address in order]
 
-    def _configure_core(self, runtime, instruction, active_ports):
+    def _configure_core(self, runtime, instruction, active_ports, node_name):
         active_key = f"{runtime.tag}{runtime.node_num}"
         active_core_ports = None
         if runtime.kind == "pe":
-            ports = sorted(active_ports.get((runtime.x, runtime.y), ()))
+            ports = sorted(
+                name
+                for name in active_ports.get((runtime.x, runtime.y), ())
+                if name in runtime.native_ports
+            )
             if not ports:
                 raise FabricError(
                     f"PE {active_key} has no active native ports in committed decisions"
@@ -819,7 +825,7 @@ class GarnetDesign:
             runtime.x,
             runtime.y,
             instruction,
-            node_name=active_key,
+            node_name=node_name,
             pnr_tag=runtime.tag,
             node_num=runtime.node_num,
             active_core_ports=active_core_ports,
@@ -920,15 +926,15 @@ class GarnetDesign:
                     f"static core {instance_id} is assigned multiple DFG nodes"
                 )
             execution_nodes[instance_id] = next(iter(nodes))
-        allowed_deployment_instances = {
-            instance_id
-            for instance_id in execution_nodes
+        deployable_nodes = {
+            node
+            for instance_id, node in execution_nodes.items()
             if self._instances[instance_id].kind in ("memory", "pond")
-        } | set(io_by_instance)
-        unknown_deployment = sorted(set(deployment) - allowed_deployment_instances)
+        } | {io.node for io in io_by_instance.values()}
+        unknown_deployment = sorted(set(deployment) - deployable_nodes)
         if unknown_deployment:
             raise FabricError(
-                f"deployment names unmapped or non-deployable fabric instances {unknown_deployment}"
+                f"deployment names unmapped or non-deployable DFG nodes {unknown_deployment}"
             )
 
         active_ports = self._active_ports(decisions)
@@ -973,20 +979,47 @@ class GarnetDesign:
                             f"{decision.instance}.{decision.template} stencil_valid "
                             "output disagrees with stencil_valid_enable"
                         )
+                match = re.fullmatch(
+                    r"configure_i([1-9][0-9]*)_o([1-9][0-9]*)(?:_valid)?",
+                    decision.template,
+                )
+                if match is None:
+                    raise FabricError(
+                        f"controller template {decision.template} has invalid port selection"
+                    )
+                controller_deployment = deployment.get(decision.node, {})
+                if (
+                    runtime.kind == "pond"
+                    and type(runtime.core).__name__ == "PondCore"
+                    and "init" in controller_deployment
+                ):
+                    raise FabricError(
+                        "legacy Pond native encoder cannot combine init preload "
+                        "with controller configuration"
+                    )
                 instruction = encode_controller(
                     runtime.kind,
                     decision.binds,
-                    deployment.get(instance_id, {}),
+                    controller_deployment,
+                    input_count=int(match.group(1)),
+                    output_count=int(match.group(2)),
                 )
             else:
                 raise FabricError(f"unsupported execution kind {runtime.kind}")
-            entries = self._configure_core(runtime, instruction, active_ports)
+            entries = self._configure_core(
+                runtime,
+                instruction,
+                active_ports,
+                decision.node,
+            )
             native_configs.append((instance_id, entries))
 
         for instance_id, io in sorted(io_by_instance.items()):
             runtime = self._instances[instance_id]
-            instruction = deployment.get(instance_id, {})
-            entries = self._configure_core(runtime, instruction, active_ports)
+            instruction = deployment.get(io.node, {})
+            entries = self._configure_core(
+                runtime, instruction, active_ports, io.node
+            )
             native_configs.append((instance_id, entries))
 
         bitstream = self._merge_configs(native_configs)

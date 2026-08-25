@@ -380,6 +380,7 @@ def test_live_control_ports_are_excluded_from_schedulable_fabric():
     flush = PortNode("flush", 0, 0, 1)
     tile.ports["flush"] = flush
     tile.inputs = tuple(tile.inputs) + ("flush",)
+    garnet.interconnect.tile_circuits[(0, 0)].core._inputs.append(FakePort("flush"))
 
     document = GarnetDesign(garnet).fabric_document()
 
@@ -389,6 +390,9 @@ def test_live_control_ports_are_excluded_from_schedulable_fabric():
         for net in document["nets"]
         for pin in net["pins"]
     )
+    pe = find_instance(document, "pe")
+    pe_type = document["types"][pe["type"]]
+    assert all(resource["id"] != "flush" for resource in pe_type["resources"])
 
 
 def test_legacy_pond_with_null_mode_list_uses_native_pond_contract():
@@ -434,7 +438,56 @@ def test_pe_mapping_uses_lassen_instruction_and_native_placement_encoder(fake_la
     assert call["instruction"][0] == "add"
     assert call["pnr_tag"] == "p"
     assert call["active_core_ports"][f"p{call['node_num']}"]
+    assert call["node_name"] == "node-0"
     assert result.bitstream == ((0x2001, 2),)
+
+
+def test_pe_active_ports_exclude_colocated_pond_ports(fake_lassen):
+    garnet, interconnect, _, _ = make_live_garnet(registered=False, with_pond=True)
+    tile = interconnect.get_graph(17)[(0, 0)]
+    pond_output = PortNode("PondTop_output_width_17_num_0", 0, 0, 17)
+    destination = next(
+        node for node in tile.switchbox.get_all_sbs()
+        if node.io is SwitchBoxIO.SB_OUT
+    )
+    pond_output.add_edge(destination)
+    tile.ports[pond_output.name] = pond_output
+    tile.outputs = tuple(tile.outputs) + (pond_output.name,)
+    design = GarnetDesign(garnet)
+    document = design.fabric_document()
+    pe = find_instance(document, "pe")
+    route_instance, route_template = design.fabric_ids_for_edge(
+        pond_output, destination
+    )
+
+    design.lower_mapping(
+        mapping_document(
+            design,
+            decisions=[
+                {
+                    "node": "pe-node",
+                    "instance": pe["id"],
+                    "template": "add",
+                    "time": 0,
+                },
+                {
+                    "node": "pond-route",
+                    "instance": route_instance,
+                    "template": route_template,
+                    "time": 0,
+                },
+            ],
+        ),
+        compress=False,
+    )
+
+    call = next(
+        item for item in interconnect.placement_calls
+        if item["pnr_tag"] == "p"
+    )
+    active = call["active_core_ports"][f"p{call['node_num']}"]
+    assert pond_output.name not in active
+    assert all(name.startswith("PE_") for name in active)
 
 
 def test_predicate_route_resolves_the_native_one_bit_edge():
@@ -494,9 +547,10 @@ def test_io_mapping_uses_directional_endpoint_and_native_io_configuration():
         decisions=[{"node": "source", "instance": endpoint["id"], "template": "input", "time": 0}],
         io=[{"node": "source", "instance": endpoint["id"], "time": 0, "direction": "input"}],
     )
-    design.lower_mapping(package, deployment={endpoint["id"]: {}}, compress=False)
+    design.lower_mapping(package, deployment={"source": {}}, compress=False)
 
     assert interconnect.placement_calls[-1]["pnr_tag"] == "I"
+    assert interconnect.placement_calls[-1]["node_name"] == "source"
     wrong = mapping_document(
         design,
         io=[{"node": "sink", "instance": endpoint["id"], "time": 0, "direction": "output"}],
@@ -523,26 +577,125 @@ def test_pond_mapping_flattens_fixed_semantics_and_gets_addresses_only_from_depl
         "regfile2out_0_cycle_start": "17", "regfile2out_0_extent_0": "16",
         "regfile2out_0_read_enable": "1", "regfile2out_0_cycle_stride_0": "1", "regfile2out_0_read_stride_0": "1",
     })
-    deployment = {
+    package = mapping_document(
+        design,
+        decisions=[
+            {
+                "node": "pond-node",
+                "instance": pond["id"],
+                "template": "configure_i1_o1",
+                "time": 0,
+                "binds": binds,
+            }
+        ],
+    )
+    physical_deployment = {
         pond["id"]: {
             "in2regfile_0_write_start": 0,
             "regfile2out_0_read_start": 0,
         }
     }
+    with pytest.raises(FabricError, match="DFG nodes"):
+        design.lower_mapping(
+            package,
+            deployment=physical_deployment,
+            compress=False,
+        )
+    deployment = {
+        "pond-node": {
+            "in2regfile_0_write_start": 0,
+            "regfile2out_0_read_start": 0,
+        }
+    }
 
-    design.lower_mapping(
-        mapping_document(
-            design,
-            decisions=[{"node": "pond-node", "instance": pond["id"], "template": "configure_i1_o1", "time": 0, "binds": binds}],
-        ),
-        deployment=deployment,
-        compress=False,
+    design.lower_mapping(package, deployment=deployment, compress=False)
+
+    call = next(
+        call for call in interconnect.placement_calls
+        if call["pnr_tag"] == "M"
     )
-
-    instruction = interconnect.placement_calls[-1]["instruction"]
+    instruction = call["instruction"]
     assert instruction["mode"] == "pond"
     assert instruction["config"]["regfile2out_0"]["read_data_starting_addr"] == [0]
-    assert interconnect.placement_calls[-1]["pnr_tag"] == "M"
+    assert call["node_name"] == "pond-node"
+
+
+def test_pond_rejects_preload_combined_with_controller_configuration():
+    pond_type = type(
+        "PondCore",
+        (FakeCore,),
+        {
+            "get_modes_supported": lambda self: None,
+            "get_port_remap": lambda self: {
+                "data_in_pond_0": "PondTop_input_width_17_num_0",
+                "data_out_pond_0": "PondTop_output_width_17_num_0",
+            },
+        },
+    )
+    garnet, interconnect, _, _ = make_live_garnet()
+    garnet.interconnect.tile_circuits[(0, 0)].additional_cores = [
+        pond_type(
+            "pond",
+            ("PondTop_input_width_17_num_0",),
+            ("PondTop_output_width_17_num_0",),
+        )
+    ]
+    design = GarnetDesign(garnet)
+    document = design.fabric_document()
+    pond = find_instance(document, "pond")
+    template = find_template(document, pond, "configure_i1_o1")
+
+    with pytest.raises(FabricError, match="cannot combine init preload"):
+        design.lower_mapping(
+            mapping_document(
+                design,
+                decisions=[
+                    {
+                        "node": "pond-node",
+                        "instance": pond["id"],
+                        "template": "configure_i1_o1",
+                        "time": 0,
+                        "binds": zero_binds(template),
+                    }
+                ],
+            ),
+            deployment={"pond-node": {"init": [11, 22]}},
+            compress=False,
+        )
+    assert not interconnect.placement_calls
+
+
+def test_pond_rejects_controller_for_disconnected_physical_port():
+    garnet, _, _, _ = make_live_garnet(with_pond=True)
+    design = GarnetDesign(garnet)
+    document = design.fabric_document()
+    pond = find_instance(document, "pond")
+    template = find_template(document, pond, "configure_i1_o1")
+    binds = zero_binds(template)
+    binds.update(
+        {
+            "in2regfile_1_enable": "1",
+            "in2regfile_1_dimensionality": "1",
+            "in2regfile_1_extent_0": "1",
+        }
+    )
+
+    with pytest.raises(FabricError, match="disconnected input port 1"):
+        design.lower_mapping(
+            mapping_document(
+                design,
+                decisions=[
+                    {
+                        "node": "pond-node",
+                        "instance": pond["id"],
+                        "template": "configure_i1_o1",
+                        "time": 0,
+                        "binds": binds,
+                    }
+                ],
+            ),
+            compress=False,
+        )
 
 
 def test_memory_mapping_flattens_fixed_semantics_and_calls_native_lake_encoder():
@@ -571,7 +724,7 @@ def test_memory_mapping_flattens_fixed_semantics_and_calls_native_lake_encoder()
         "stencil_delay": "3",
     })
     deployment = {
-        memory["id"]: {"in2agg_0_write_start": 0, "tb2out_0_read_start": 0}
+        "memory-node": {"in2agg_0_write_start": 0, "tb2out_0_read_start": 0}
     }
 
     design.lower_mapping(
@@ -588,6 +741,7 @@ def test_memory_mapping_flattens_fixed_semantics_and_calls_native_lake_encoder()
     assert instruction["config"]["in2agg_0"]["cycle_stride"] == [1, 8]
     assert instruction["config"]["tb2out_0"]["read_data_stride"] == [1, 8]
     assert instruction["stencil_delay"] == 3
+    assert interconnect.placement_calls[-1]["node_name"] == "memory-node"
     assert instruction["config"]["stencil_valid"]["extent"] == [900, 100]
 
 
