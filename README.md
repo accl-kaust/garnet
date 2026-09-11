@@ -12,6 +12,10 @@ $ python garnet.py --width 4 --height 2
 ```
 For installation instructions, read on.
 
+Grail integrations use the target-owned
+[architecture bridge](docs/grail_backend.md) to export a live Garnet fabric
+and lower symbolic mappings through Garnet's native configuration APIs.
+
 
 # Install and Build (also see issue https://github.com/StanfordAHA/garnet/issues/1037)
 
